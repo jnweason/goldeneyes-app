@@ -1,0 +1,10 @@
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+android/build.log
+android/app/src/main/assets/*.tflite
+ios/build/
+ios/build.log
+ios/GoldenEyes.xcodeproj/
+.DS_Store

@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key><string>zh-Hant</string>
+	<key>CFBundleDisplayName</key><string>黃金瞳</string>
+	<key>CFBundleExecutable</key><string>$(EXECUTABLE_NAME)</string>
+	<key>CFBundleIdentifier</key><string>$(PRODUCT_BUNDLE_IDENTIFIER)</string>
+	<key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+	<key>CFBundleName</key><string>$(PRODUCT_NAME)</string>
+	<key>CFBundlePackageType</key><string>APPL</string>
+	<key>CFBundleShortVersionString</key><string>$(MARKETING_VERSION)</string>
+	<key>CFBundleVersion</key><string>$(CURRENT_PROJECT_VERSION)</string>
+	<key>LSRequiresIPhoneOS</key><true/>
+	<key>UILaunchScreen</key><dict><key>UIColorName</key><string></string></dict>
+	<key>UIRequiresFullScreen</key><true/>
+	<key>UIStatusBarStyle</key><string>UIStatusBarStyleLightContent</string>
+	<key>UISupportedInterfaceOrientations</key><array><string>UIInterfaceOrientationPortrait</string></array>
+	<key>UISupportedInterfaceOrientations~ipad</key><array><string>UIInterfaceOrientationPortrait</string></array>
+	<key>NSCameraUsageDescription</key><string>黃金瞳使用相機顯示實境畫面，並在畫面中辨識人物位置。影像只在手機上處理，不會上傳。</string>
+	<key>NSLocationWhenInUseUsageDescription</key><string>黃金瞳需要你的位置，才能找到附近開放的人、車與店家。</string>
+	<key>NSLocationAlwaysAndWhenInUseUsageDescription</key><string>發出緊急求救時，黃金瞳需要在背景持續回報你的位置給救援者。</string>
+	<key>NSNearbyInteractionUsageDescription</key><string>黃金瞳使用 UWB 超寬頻精準測量附近黃金瞳用戶的距離與方向，讓氣泡準確出現在對方身上。</string>
+	<key>NSNearbyInteractionAllowOnceUsageDescription</key><string>黃金瞳使用 UWB 超寬頻精準測量附近黃金瞳用戶的距離與方向。</string>
+	<key>NSBluetoothAlwaysUsageDescription</key><string>黃金瞳透過藍牙辨識附近的黃金瞳用戶，並在緊急求救時發出信標讓救援者找到你。</string>
+	<key>NSMotionUsageDescription</key><string>黃金瞳使用動作感測比對走路節奏，判斷畫面中哪一位是你要找的人。</string>
+	<key>NSMicrophoneUsageDescription</key><string>聲波搜尋功能需要使用麥克風偵測求救警報聲。</string>
+	<key>UIBackgroundModes</key><array><string>location</string><string>bluetooth-central</string><string>bluetooth-peripheral</string></array>
+</dict>
+</plist>

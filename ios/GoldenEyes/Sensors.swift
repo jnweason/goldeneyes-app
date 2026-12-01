@@ -1,0 +1,124 @@
+// 黃金瞳 iOS：GPS / 指南針 / 動作感測 / 藍牙信標
+import Foundation
+import CoreLocation
+import CoreMotion
+import CoreBluetooth
+
+// MARK: - GPS 與指南針
+final class LocationService: NSObject, CLLocationManagerDelegate {
+    private let lm = CLLocationManager()
+    private(set) var location: CLLocation?
+    private(set) var heading: Double?      // 真北方位（度）
+    var onUpdate: (() -> Void)?
+
+    override init() {
+        super.init()
+        lm.delegate = self
+        lm.desiredAccuracy = kCLLocationAccuracyBest
+        lm.distanceFilter = kCLDistanceFilterNone
+        lm.headingOrientation = .portrait
+    }
+    func start() {
+        lm.requestWhenInUseAuthorization()
+        lm.startUpdatingLocation()
+        if CLLocationManager.headingAvailable() { lm.startUpdatingHeading() }
+    }
+    /// 緊急求救時：背景持續定位（讓 App 在背景仍能送出求救心跳）
+    func setBackground(_ on: Bool) {
+        if on { lm.requestAlwaysAuthorization() }
+        lm.allowsBackgroundLocationUpdates = on
+        lm.pausesLocationUpdatesAutomatically = !on
+        lm.showsBackgroundLocationIndicator = on
+    }
+    func locationManager(_ m: CLLocationManager, didUpdateLocations locs: [CLLocation]) {
+        if let l = locs.last, l.horizontalAccuracy >= 0 { location = l; onUpdate?() }
+    }
+    func locationManager(_ m: CLLocationManager, didUpdateHeading h: CLHeading) {
+        if h.headingAccuracy >= 0 { heading = h.trueHeading >= 0 ? h.trueHeading : h.magneticHeading }
+    }
+    func locationManagerShouldDisplayHeadingCalibration(_ m: CLLocationManager) -> Bool { true }
+}
+
+// MARK: - 動作特徵：垂直加速度 10 Hz、最近 4 秒（供別人比對走路節奏）
+final class MotionService {
+    private let mm = CMMotionManager()
+    private var buf: [Double] = []
+    private var acc = 0.0, cnt = 0
+    private(set) var lastT: Double = 0          // 本機時間（毫秒）
+    func start() {
+        guard mm.isDeviceMotionAvailable else { return }
+        mm.deviceMotionUpdateInterval = 1.0 / 50.0
+        mm.startDeviceMotionUpdates(to: .main) { [weak self] m, _ in
+            guard let self, let m else { return }
+            let g = m.gravity, u = m.userAcceleration
+            // 使用者加速度投影到重力方向，取「向上」為正，單位 m/s²
+            let up = -(u.x * g.x + u.y * g.y + u.z * g.z) * 9.81
+            self.acc += up; self.cnt += 1
+            if self.cnt >= 5 {                       // 50 Hz → 10 Hz
+                self.buf.append(self.acc / Double(self.cnt)); self.acc = 0; self.cnt = 0
+                if self.buf.count > 40 { self.buf.removeFirst(self.buf.count - 40) }
+                self.lastT = Date().timeIntervalSince1970 * 1000
+            }
+        }
+    }
+    /// 上傳格式：40 個整數（×10），以逗號分隔
+    var encoded: String? {
+        guard buf.count == 40 else { return nil }
+        return buf.map { String(Int(max(-99, min(99, ($0 * 10).rounded())))) }.joined(separator: ",")
+    }
+}
+
+// MARK: - 藍牙 BLE 身分信標
+/// 臨時 ID 編碼在 Service UUID 的前 32 bit（iOS 背景廣播只保留 UUID，無法帶資料）
+enum GEUUID {
+    static let suffix = "-0000-1000-8000-474F4C44454E"
+    static let sos = CBUUID(string: "47455353" + suffix)
+    static func make(_ eid: UInt32) -> CBUUID { CBUUID(string: String(format: "%08X", eid) + suffix) }
+    static func parse(_ u: CBUUID) -> UInt32? {
+        let s = u.uuidString.uppercased()
+        guard s.count == 36, s.hasSuffix(suffix) else { return nil }
+        return UInt32(s.prefix(8), radix: 16)
+    }
+}
+
+struct BLESighting { var rssi: Double; var dist: Double; var t: Date; var sos: Bool }
+
+final class BLEService: NSObject, CBPeripheralManagerDelegate, CBCentralManagerDelegate {
+    private var peripheral: CBPeripheralManager!
+    private var central: CBCentralManager!
+    private(set) var eid: UInt32 = 0
+    private(set) var sosActive = false
+    private(set) var sightings: [UInt32: BLESighting] = [:]
+    var txPowerAt1m = -59.0, pathLossN = 2.7
+
+    override init() {
+        super.init()
+        peripheral = CBPeripheralManager(delegate: self, queue: nil)
+        central = CBCentralManager(delegate: self, queue: nil)
+    }
+    func setEid(_ id: UInt32, sos: Bool) { eid = id; sosActive = sos; restart() }
+    private func restart() {
+        guard peripheral.state == .poweredOn else { return }
+        peripheral.stopAdvertising()
+        var uuids: [CBUUID] = []
+        if eid != 0 { uuids.append(GEUUID.make(eid)) }
+        if sosActive { uuids.append(GEUUID.sos) }
+        if !uuids.isEmpty { peripheral.startAdvertising([CBAdvertisementDataServiceUUIDsKey: uuids]) }
+    }
+    func peripheralManagerDidUpdateState(_ p: CBPeripheralManager) { restart() }
+    func centralManagerDidUpdateState(_ c: CBCentralManager) {
+        if c.state == .poweredOn { c.scanForPeripherals(withServices: nil, options: [CBCentralManagerScanOptionAllowDuplicatesKey: true]) }
+    }
+    func centralManager(_ c: CBCentralManager, didDiscover p: CBPeripheral, advertisementData ad: [String: Any], rssi RSSI: NSNumber) {
+        let r = RSSI.doubleValue; guard r < 0 else { return }
+        var uuids = ad[CBAdvertisementDataServiceUUIDsKey] as? [CBUUID] ?? []
+        uuids += ad[CBAdvertisementDataOverflowServiceUUIDsKey] as? [CBUUID] ?? []
+        let hasSos = uuids.contains(GEUUID.sos)
+        for u in uuids where u != GEUUID.sos {
+            guard let id = GEUUID.parse(u), id != eid else { continue }
+            let f = sightings[id].map { 0.7 * $0.rssi + 0.3 * r } ?? r       // RSSI 平滑
+            sightings[id] = BLESighting(rssi: f, dist: pow(10, (txPowerAt1m - f) / (10 * pathLossN)), t: Date(), sos: hasSos)
+        }
+    }
+    func prune() { let now = Date(); sightings = sightings.filter { now.timeIntervalSince($0.value.t) < 10 } }
+}

@@ -1,0 +1,39 @@
+name: Android APK
+on:
+  push:
+    paths: ["android/**", ".github/workflows/android.yml"]
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: "17" }
+      - uses: gradle/actions/setup-gradle@v3
+        with: { gradle-version: "8.7" }
+      - name: 下載人物偵測模型（MediaPipe EfficientDet-Lite0）
+        run: curl -fsSL -o android/app/src/main/assets/efficientdet_lite0.tflite https://storage.googleapis.com/mediapipe-models/object_detector/efficientdet_lite0/float16/latest/efficientdet_lite0.tflite
+      - name: 編譯 APK
+        working-directory: android
+        run: |
+          set -o pipefail
+          gradle assembleRelease --no-daemon --stacktrace 2>&1 | tee build.log
+      - name: 錯誤標註
+        if: failure()
+        working-directory: android
+        run: |
+          grep -E "^e: |error:|What went wrong|Could not|Unresolved" build.log | head -60 | while IFS= read -r l; do echo "::error::${l//%/%25}"; done
+      - name: 整理 APK
+        run: cp android/app/build/outputs/apk/release/app-release.apk GoldenEyes.apk
+      - uses: actions/upload-artifact@v4
+        with: { name: GoldenEyes-android, path: GoldenEyes.apk }
+      - name: 發佈到 Releases（手機可直接下載）
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: android-latest
+          name: 黃金瞳 Android 測試版（最新）
+          prerelease: true
+          files: GoldenEyes.apk

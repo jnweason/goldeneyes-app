@@ -1,0 +1,386 @@
+// 黃金瞳 Android：AR 雷達主畫面
+package app.goldeneyes.radar
+
+import android.Manifest
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.graphics.Color
+import android.graphics.RectF
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.os.Build
+import android.os.Bundle
+import android.view.Gravity
+import android.view.MotionEvent
+import android.view.View
+import android.view.ViewGroup.LayoutParams.MATCH_PARENT
+import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
+import android.widget.*
+import androidx.appcompat.app.AlertDialog
+import androidx.appcompat.app.AppCompatActivity
+import androidx.camera.core.CameraSelector
+import androidx.camera.core.ImageAnalysis
+import androidx.camera.core.Preview
+import androidx.camera.lifecycle.ProcessCameraProvider
+import androidx.camera.view.PreviewView
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.*
+import org.json.JSONArray
+import org.json.JSONObject
+import java.util.concurrent.Executors
+import kotlin.math.roundToInt
+
+object AppState {
+    var ble: BleSvc? = null
+    var myEid = 0
+    var entities: List<Entity> = emptyList()
+    var lastSync = JSONObject()
+}
+
+class MainActivity : AppCompatActivity() {
+    private val dp by lazy { resources.displayMetrics.density }
+    private lateinit var root: FrameLayout
+    private lateinit var preview: PreviewView
+    private lateinit var overlay: BubbleOverlay
+    private lateinit var statusLbl: TextView
+    private lateinit var noticeLbl: TextView
+    private lateinit var visBtn: Button
+    private lateinit var nearTitle: TextView
+    private lateinit var nearScroll: HorizontalScrollView
+    private lateinit var nearBar: LinearLayout
+    private lateinit var edgeLeft: LinearLayout
+    private lateinit var edgeRight: LinearLayout
+    private lateinit var sosBtn: Button
+
+    private lateinit var location: LocationSvc
+    private lateinit var orient: OrientationSvc
+    private lateinit var motion: MotionSvc
+    private lateinit var ble: BleSvc
+    private lateinit var uwb: UwbSvc
+    private var detector: PersonDetector? = null
+    private val fusion = FusionEngine()
+    private val analysisExec = Executors.newSingleThreadExecutor()
+
+    private var loops: Job? = null
+    private var syncing = false
+    private var syncError: String? = null
+    private var visible = true
+    private var myId = 0
+    private var started = false
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        Config.init(this)
+        location = LocationSvc(this); orient = OrientationSvc(this); motion = MotionSvc(this)
+        ble = AppState.ble ?: BleSvc(applicationContext).also { AppState.ble = it }
+        uwb = UwbSvc(this, lifecycleScope)
+        buildUi()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (Config.token == null) { stopAll(); startActivity(Intent(this, WebPanelActivity::class.java).putExtra("panel", "auth")); return }
+        val need = requiredPerms().filter { ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED }
+        if (need.isNotEmpty() && !asked) { asked = true; requestPermissions(need.toTypedArray(), 7); return }
+        startAll()
+    }
+    private var asked = false
+    override fun onRequestPermissionsResult(code: Int, perms: Array<out String>, res: IntArray) {
+        super.onRequestPermissionsResult(code, perms, res)
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED)
+            toast("需要定位權限才能顯示附近的人、車與店家")
+        startAll()
+    }
+    override fun onPause() { super.onPause(); stopAll() }
+
+    private fun requiredPerms(): List<String> {
+        val l = mutableListOf(Manifest.permission.CAMERA, Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION)
+        if (Build.VERSION.SDK_INT >= 31) l += listOf(Manifest.permission.BLUETOOTH_SCAN, Manifest.permission.BLUETOOTH_ADVERTISE, Manifest.permission.BLUETOOTH_CONNECT)
+        if (Build.VERSION.SDK_INT >= 31 && packageManager.hasSystemFeature("android.hardware.uwb")) l += "android.permission.UWB_RANGING"
+        if (Build.VERSION.SDK_INT >= 33) l += Manifest.permission.POST_NOTIFICATIONS
+        return l
+    }
+    private fun has(p: String) = ContextCompat.checkSelfPermission(this, p) == PackageManager.PERMISSION_GRANTED
+
+    private fun startAll() {
+        if (started) return
+        started = true
+        if (has(Manifest.permission.ACCESS_FINE_LOCATION) || has(Manifest.permission.ACCESS_COARSE_LOCATION)) location.start()
+        orient.start(); motion.start()
+        if (Build.VERSION.SDK_INT < 31 || has(Manifest.permission.BLUETOOTH_SCAN)) ble.start()
+        if (has(Manifest.permission.CAMERA)) startCamera()
+        loops = lifecycleScope.launch {
+            launch { while (isActive) { tick(); delay(33) } }
+            launch { while (isActive) { doSync(); delay(2000) } }
+            launch { while (isActive) { delay(1000); evaluateGait() } }
+            launch { loadMe(); while (isActive) { refreshEid(); delay(240_000) } }
+        }
+        if (Config.sosActive) SosService.start(this)
+    }
+    private fun stopAll() {
+        if (!started) return
+        started = false
+        loops?.cancel(); location.stop(); orient.stop(); motion.stop(); uwb.stopAll()
+        if (!Config.sosActive) ble.stop()
+        try { ProcessCameraProvider.getInstance(this).get().unbindAll() } catch (_: Exception) {}
+    }
+
+    private fun startCamera() {
+        val f = ProcessCameraProvider.getInstance(this)
+        f.addListener({
+            val p = f.get()
+            val pv = Preview.Builder().build().also { it.setSurfaceProvider(preview.surfaceProvider) }
+            if (detector == null) detector = PersonDetector(this)
+            val det = detector!!
+            @Suppress("DEPRECATION")
+            val an = ImageAnalysis.Builder().setTargetResolution(android.util.Size(480, 640))
+                .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_RGBA_8888).build()
+            an.setAnalyzer(analysisExec) { det.process(it) }
+            try { p.unbindAll(); p.bindToLifecycle(this, CameraSelector.DEFAULT_BACK_CAMERA, pv, an) } catch (e: Exception) { toast("相機無法啟動：${e.message}") }
+        }, ContextCompat.getMainExecutor(this))
+    }
+
+    // ───────── 同步 ─────────
+    private suspend fun loadMe() {
+        try { val d = Api.call("me") as? JSONObject; myId = d?.optJSONObject("user")?.optInt("id") ?: d?.optInt("id") ?: 0; uwb.myId = myId } catch (e: ApiException) { if (e.unauthorized) logout() } catch (_: Exception) {}
+    }
+    private suspend fun refreshEid() {
+        try {
+            val d = Api.call("code_mine") as? JSONObject ?: return
+            AppState.myEid = d.optLong("code").toInt()
+            ble.setEid(AppState.myEid, Config.sosActive)
+        } catch (_: Exception) {}
+    }
+    private suspend fun doSync() {
+        val loc = location.location ?: return
+        if (syncing || Config.token == null) return
+        syncing = true
+        try {
+            val b = JSONObject().put("lat", loc.latitude).put("lon", loc.longitude).put("acc", loc.accuracy.roundToInt())
+                .put("speed", if (loc.hasSpeed()) loc.speed.toDouble() else 0.0).put("platform", "android").put("uwb", if (uwb.supported) 1 else 0)
+            orient.heading?.let { b.put("heading", it.roundToInt()) }
+            if (loc.hasAltitude()) { b.put("alt", loc.altitude); if (Build.VERSION.SDK_INT >= 26 && loc.hasVerticalAccuracy()) b.put("alt_acc", loc.verticalAccuracyMeters.toDouble()) }
+            if (AppState.myEid != 0) b.put("ble_eid", AppState.myEid)
+            motion.encoded?.let { b.put("motion", it); b.put("motion_t", (motion.lastT + fusion.serverOffsetMs).toLong()) }
+            val sent = System.currentTimeMillis().toDouble()
+            val d = Api.call("sync", b) as? JSONObject ?: JSONObject()
+            val now = System.currentTimeMillis().toDouble()
+            if (d.has("server_ms")) fusion.serverOffsetMs = d.getDouble("server_ms") - (sent + now) / 2
+            AppState.lastSync = d
+            AppState.entities = (d.optJSONArray("entities") ?: JSONArray()).objects().mapNotNull { Entity.parse(it) }
+            visible = d.optInt("visible", 0) == 1
+            (d.optJSONArray("uwb_inbox") ?: JSONArray()).objects().forEach { uwb.receive(it.optInt("from"), it.optString("kind"), it.optString("payload")) }
+            uwb.maintain(AppState.entities) { Geo.distance(loc.latitude, loc.longitude, it.lat, it.lon) }
+            syncError = null
+            updateNotice(d); updateVisButton()
+        } catch (e: ApiException) { if (e.unauthorized) logout() else syncError = e.message }
+        catch (e: Exception) { syncError = "網路連線失敗" }
+        finally { syncing = false }
+    }
+    private fun evaluateGait() {
+        ble.prune()
+        detector?.let { fusion.evaluate(AppState.entities, it, ble.sightings, uwb.readings, location.location) }
+    }
+
+    // ───────── 每幀 ─────────
+    private fun tick() {
+        val w = overlay.width; val h = overlay.height
+        if (w == 0) return
+        val det = detector
+        det?.viewW = w; det?.viewH = h; det?.ensureFocal()
+        val f = det?.fView?.takeIf { it > 0 } ?: (w / 2.0 / Math.tan(Math.toRadians(32.5)))
+        val tracks = det?.tracks ?: emptyMap()
+        val (places, near, edges) = fusion.place(AppState.entities, w, h, f, orient.rot, tracks, uwb.readings, ble.sightings, location.location, Config.flipAzimuth)
+        overlay.update(places, if (Config.showBoxes) tracks.values.map { RectF(it.rect) } else emptyList())
+        renderNear(near); renderEdges(edges)
+        val st = ArrayList<String>()
+        val l = location.location
+        st += if (l != null) "GPS ±${l.accuracy.roundToInt()}m" else "等待 GPS…"
+        st += if (uwb.supported) "UWB ${uwb.activeCount}" else "無 UWB"
+        st += "藍牙 ${ble.sightings.size}"
+        st += "人物 ${tracks.size}"
+        det?.error?.let { st += it }
+        uwb.lastError?.let { st += it }
+        syncError?.let { st += "同步失敗：$it" }
+        val s = st.joinToString(" · ")
+        if (statusLbl.text != s) statusLbl.text = s
+        statusLbl.background = round(if (syncError != null) Color.argb(220, 229, 57, 53) else Color.argb(140, 0, 0, 0), 10f)
+    }
+
+    private var nearKey = ""
+    private fun renderNear(list: List<NearItem>) {
+        val key = list.joinToString(",") { "${it.entity.id}:${it.distance.toInt()}:${it.source}" }
+        if (key == nearKey) return; nearKey = key
+        nearBar.removeAllViews()
+        nearScroll.visibility = if (list.isEmpty()) View.GONE else View.VISIBLE
+        nearTitle.visibility = nearScroll.visibility
+        for (n in list) {
+            val b = TextView(this)
+            b.text = "${n.entity.name.take(10)}  " + if (n.entity.kind == "building") n.source else "約 ${maxOf(1, n.distance.roundToInt())}m · ${n.source}"
+            b.setTextColor(Color.rgb(25, 25, 25)); b.textSize = 14f; b.setTypeface(null, Typeface.BOLD)
+            b.setPadding((14 * dp).toInt(), (8 * dp).toInt(), (14 * dp).toInt(), (8 * dp).toInt())
+            b.background = GradientDrawable().apply { setColor(Color.WHITE); cornerRadius = 20 * dp; setStroke((2 * dp).toInt(), BubbleOverlay.color(n.entity.kind)) }
+            b.setOnClickListener { openEntity(n.entity) }
+            nearBar.addView(b, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { marginEnd = (8 * dp).toInt() })
+        }
+    }
+    private var edgeKey = ""
+    private fun renderEdges(list: List<EdgeItem>) {
+        val key = list.joinToString("") { "${it.entity.id}${it.left}${it.distance.toInt()}" }
+        if (key == edgeKey) return; edgeKey = key
+        edgeLeft.removeAllViews(); edgeRight.removeAllViews()
+        for (e in list.sortedBy { it.distance }.take(8)) {
+            val t = TextView(this); t.textSize = 12f; t.setTextColor(Color.WHITE)
+            t.text = if (e.left) "‹ ${e.entity.name.take(8)} ${e.distance.toInt()}m" else "${e.entity.name.take(8)} ${e.distance.toInt()}m ›"
+            t.setPadding((8 * dp).toInt(), (4 * dp).toInt(), (8 * dp).toInt(), (4 * dp).toInt())
+            t.background = GradientDrawable().apply { setColor(Color.argb(165, 0, 0, 0)); cornerRadius = 12 * dp; setStroke((1.5f * dp).toInt(), BubbleOverlay.color(e.entity.kind)) }
+            t.setOnClickListener { openEntity(e.entity) }
+            (if (e.left) edgeLeft else edgeRight).addView(t, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { bottomMargin = (6 * dp).toInt() })
+        }
+    }
+    private fun updateNotice(d: JSONObject) {
+        var t = ""
+        if (d.optInt("visible", 0) == 0) t = "你目前是隱身狀態：別人看不到你，你也看不到附近的人與車。點左上「雷達」開啟。"
+        else if (d.has("zone") && !d.isNull("zone")) t = "你在屏蔽區「${d.optString("zone")}」內：位置不會公開，也不會被記錄。"
+        if (d.optBoolean("drive_lock")) t = "車速超過 15 km/h：互動已鎖定。"
+        noticeLbl.text = t; noticeLbl.visibility = if (t.isEmpty()) View.GONE else View.VISIBLE
+    }
+    private fun updateVisButton() {
+        visBtn.text = if (visible) "● 雷達 開" else "○ 隱身中"
+        visBtn.background = round(if (visible) Color.rgb(201, 151, 28) else Color.argb(200, 60, 60, 60), 20f)
+    }
+    private fun toggleVisible() {
+        lifecycleScope.launch {
+            try {
+                val d = Api.call("update_profile", JSONObject().put("is_visible", if (visible) 0 else 1)) as? JSONObject
+                visible = d?.optInt("is_visible", 0) == 1
+                updateVisButton(); toast(if (visible) "已公開：附近開啟雷達的人可以看到你" else "已隱身：位置已從伺服器移除")
+                doSync()
+            } catch (e: Exception) { toast(e.message ?: "失敗") }
+        }
+    }
+
+    // ───────── 面板 ─────────
+    private fun openEntity(e: Entity) = when (e.kind) {
+        "building" -> openPanel("building", JSONObject().put("id", e.ref))
+        "sos" -> openPanel("sosd", JSONObject().put("id", e.ref))
+        else -> openPanel("entity", JSONObject().put("entity", e.raw))
+    }
+    fun openPanel(p: String, data: JSONObject = JSONObject()) {
+        data.put("entities", JSONArray(AppState.entities.map { it.raw }))
+        val s = AppState.lastSync
+        if (s.length() > 0) data.put("sync", JSONObject().put("place", s.opt("place") ?: JSONObject.NULL).put("drive_lock", s.optBoolean("drive_lock")))
+        val l = location.location
+        val i = Intent(this, WebPanelActivity::class.java).putExtra("panel", p).putExtra("data", data.toString())
+        if (l != null) i.putExtra("pos", "${l.latitude},${l.longitude},${l.accuracy.roundToInt()},${l.altitude},${if (Build.VERSION.SDK_INT >= 26 && l.hasVerticalAccuracy()) l.verticalAccuracyMeters.roundToInt() else 0}")
+        startActivity(i)
+    }
+    private fun logout() { Config.token = null; stopAll(); startActivity(Intent(this, WebPanelActivity::class.java).putExtra("panel", "auth")) }
+    private fun askServer() {
+        val et = EditText(this); et.setText(Config.server)
+        AlertDialog.Builder(this).setTitle("伺服器網址").setMessage("黃金瞳網站的網址（結尾為 /goldeneyes/）").setView(et)
+            .setNegativeButton("取消", null).setPositiveButton("儲存") { _, _ -> val t = et.text.toString().trim(); if (t.startsWith("https://")) Config.server = t }.show()
+    }
+    private fun showMenu(anchor: View) {
+        val m = PopupMenu(this, anchor)
+        val items = listOf(
+            "信標模式（顯示定位碼）" to { openPanel("beacon") },
+            "建築、樓層與定位碼" to { openPanel("codes") },
+            "屏蔽區" to { openPanel("zones") },
+            "連線診斷" to { openPanel("diag") },
+            "顯示 / 隱藏人物偵測框" to { Config.showBoxes = !Config.showBoxes },
+            "UWB 方向左右反轉（校正用）" to { Config.flipAzimuth = !Config.flipAzimuth; toast(if (Config.flipAzimuth) "已反轉 UWB 左右方向" else "已恢復 UWB 預設方向") },
+            "伺服器設定" to { askServer() },
+        )
+        items.forEachIndexed { i, it -> m.menu.add(0, i, i, it.first) }
+        m.setOnMenuItemClickListener { items[it.itemId].second(); true }
+        m.show()
+    }
+
+    // ───────── 畫面 ─────────
+    private fun round(c: Int, r: Float) = GradientDrawable().apply { setColor(c); cornerRadius = r * dp }
+    private fun toast(t: String) = Toast.makeText(this, t, Toast.LENGTH_SHORT).show()
+
+    private fun buildUi() {
+        root = FrameLayout(this); root.setBackgroundColor(Color.BLACK)
+        preview = PreviewView(this).apply { scaleType = PreviewView.ScaleType.FILL_CENTER }
+        root.addView(preview, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+        overlay = BubbleOverlay(this).apply { onTap = { openEntity(it) }; topLimit = 110 * dp }
+        root.addView(overlay, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+
+        val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding((12 * dp).toInt(), (36 * dp).toInt(), (12 * dp).toInt(), 0) }
+        val top = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+        visBtn = Button(this).apply { setTextColor(Color.WHITE); textSize = 14f; isAllCaps = false; setOnClickListener { toggleVisible() } }
+        top.addView(visBtn, LinearLayout.LayoutParams(WRAP_CONTENT, (40 * dp).toInt()))
+        top.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
+        val menu = Button(this).apply { text = "⋯"; textSize = 22f; setTextColor(Color.WHITE); background = round(Color.argb(140, 0, 0, 0), 20f) }
+        menu.setOnClickListener { showMenu(it) }
+        top.addView(menu, LinearLayout.LayoutParams((44 * dp).toInt(), (44 * dp).toInt()))
+        col.addView(top)
+        statusLbl = TextView(this).apply { setTextColor(Color.WHITE); textSize = 12f; setPadding((10 * dp).toInt(), (5 * dp).toInt(), (10 * dp).toInt(), (5 * dp).toInt()); maxLines = 2 }
+        col.addView(statusLbl, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { topMargin = (8 * dp).toInt() })
+        noticeLbl = TextView(this).apply { setTextColor(Color.WHITE); textSize = 13f; visibility = View.GONE; background = round(Color.argb(210, 120, 60, 0), 10f); setPadding((10 * dp).toInt(), (6 * dp).toInt(), (10 * dp).toInt(), (6 * dp).toInt()) }
+        col.addView(noticeLbl, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = (6 * dp).toInt() })
+        root.addView(col, FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT, Gravity.TOP))
+
+        edgeLeft = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        edgeRight = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.END }
+        root.addView(edgeLeft, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.START or Gravity.CENTER_VERTICAL).apply { marginStart = (6 * dp).toInt() })
+        root.addView(edgeRight, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.END or Gravity.CENTER_VERTICAL).apply { marginEnd = (6 * dp).toInt() })
+
+        val bottom = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        nearTitle = TextView(this).apply { text = "附近（距離太近，GPS 無法判斷方向）"; setTextColor(Color.WHITE); textSize = 12f; visibility = View.GONE; setShadowLayer(4f, 0f, 1f, Color.BLACK); setPadding((12 * dp).toInt(), 0, 0, (4 * dp).toInt()) }
+        bottom.addView(nearTitle)
+        nearScroll = HorizontalScrollView(this).apply { visibility = View.GONE; isHorizontalScrollBarEnabled = false }
+        nearBar = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setPadding((12 * dp).toInt(), 0, (12 * dp).toInt(), (8 * dp).toInt()) }
+        nearScroll.addView(nearBar)
+        bottom.addView(nearScroll)
+        val navRow = FrameLayout(this)
+        val nav = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setBackgroundColor(Color.argb(235, 13, 13, 13)) }
+        listOf("訊息" to "chats", "店家" to "shops", "SPACER" to "", "救援" to "rescue", "我的" to "me").forEach { (t, p) ->
+            if (t == "SPACER") { nav.addView(View(this), LinearLayout.LayoutParams(0, (60 * dp).toInt(), 1f)); return@forEach }
+            val b = TextView(this).apply {
+                text = t; gravity = Gravity.CENTER; textSize = 15f; setTypeface(null, Typeface.BOLD)
+                setTextColor(if (p == "rescue") Color.rgb(255, 138, 128) else Color.WHITE)
+                setOnClickListener { openPanel(p) }
+            }
+            nav.addView(b, LinearLayout.LayoutParams(0, (60 * dp).toInt(), 1f))
+        }
+        navRow.addView(nav, FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT, Gravity.BOTTOM))
+        sosBtn = Button(this).apply {
+            text = "SOS"; textSize = 17f; setTextColor(Color.WHITE); setTypeface(null, Typeface.BOLD)
+            background = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(Color.rgb(230, 56, 54)); setStroke((3 * dp).toInt(), Color.WHITE) }
+        }
+        setupSos()
+        navRow.addView(sosBtn, FrameLayout.LayoutParams((64 * dp).toInt(), (64 * dp).toInt(), Gravity.CENTER_HORIZONTAL or Gravity.BOTTOM).apply { bottomMargin = (8 * dp).toInt() })
+        bottom.addView(navRow)
+        root.addView(bottom, FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT, Gravity.BOTTOM))
+        setContentView(root)
+        updateVisButton()
+    }
+
+    /** SOS：按住 2.5 秒直接啟動；已啟動時點一下開啟求救面板 */
+    private fun setupSos() {
+        var job: Job? = null
+        sosBtn.setOnTouchListener { v, ev ->
+            when (ev.action) {
+                MotionEvent.ACTION_DOWN -> job = lifecycleScope.launch {
+                    delay(2500)
+                    v.performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS)
+                    openPanel("sos", JSONObject().put("start", true)); job = null
+                }
+                MotionEvent.ACTION_UP -> {
+                    if (job != null) {
+                        job?.cancel(); job = null
+                        if (Config.sosActive) openPanel("sos") else toast("緊急求救：請按住 SOS 約 3 秒")
+                    }
+                    v.performClick()
+                }
+                MotionEvent.ACTION_CANCEL -> { job?.cancel(); job = null }
+            }
+            true
+        }
+    }
+}

@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.GoldenEyes" parent="Theme.AppCompat.NoActionBar">
+        <item name="android:windowBackground">@android:color/black</item>
+        <item name="android:statusBarColor">@android:color/black</item>
+        <item name="colorAccent">#C9971C</item>
+    </style>
+    <style name="Theme.GoldenEyes.Panel" parent="Theme.AppCompat.Light.NoActionBar">
+        <item name="android:windowBackground">#FAF7F0</item>
+        <item name="android:statusBarColor">#FAF7F0</item>
+        <item name="android:windowLightStatusBar">true</item>
+    </style>
+</resources>
