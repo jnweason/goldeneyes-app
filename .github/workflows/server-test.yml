@@ -10,9 +10,11 @@ jobs:
       - uses: actions/checkout@v4
       - name: 在全新 Ubuntu 24.04 上執行安裝腳本
         run: |
+          set -o pipefail
           sudo systemctl stop mysql 2>/dev/null || true
-          sudo apt-get remove -y --purge mysql-server mysql-client mysql-common 'mysql-server-*' 'mysql-client-*' >/dev/null 2>&1 || true
-          sudo rm -rf /etc/mysql /var/lib/mysql
+          sudo DEBIAN_FRONTEND=noninteractive apt-get purge -y 'mysql-*' >/dev/null 2>&1 || true
+          sudo apt-get autoremove -y >/dev/null 2>&1 || true
+          sudo rm -rf /var/lib/mysql /etc/mysql
           sudo GE_DOMAIN=ci-test.invalid GE_SKIP_UPGRADE=1 timeout 1200 bash -x server/install.sh 2>&1 | tee install.log
       - name: 驗證 API、資料庫、推播與 WebSocket
         run: |
@@ -42,6 +44,6 @@ jobs:
         if: failure()
         run: |
           enc() { python3 -c "import sys;print(sys.stdin.read().replace('%','%25').replace('\r','').replace('\n','%0A'))"; }
-          echo "::error title=install-steps::$(grep -E '▶|⚠|✓|rror|ailed|denied' install.log | tail -40 | enc)"
+          echo "::error title=install-steps::$(grep -E '▶|⚠|✓|✗|ERROR|rror|ailed|denied' install.log | grep -v '^+' | tail -40 | enc)"
           echo "::error title=install-tail::$(tail -40 install.log | enc)"
           echo "::error title=services::$( (systemctl is-active nginx php8.3-fpm mariadb ge-push; sudo nginx -t 2>&1; sudo tail -15 /var/log/nginx/error.log; sudo journalctl -u ge-push --no-pager | tail -10; ls -la /var/www/html/goldeneyes | head) 2>&1 | enc)"

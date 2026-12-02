@@ -4,7 +4,10 @@
 #   curl -fsSL https://raw.githubusercontent.com/jnweason/goldeneyes-app/main/server/install.sh | bash
 # 可重複執行：已安裝的部分會保留（資料庫密碼、資料不會被覆蓋）
 set -euo pipefail
-export DEBIAN_FRONTEND=noninteractive
+trap 'echo "✗ 安裝失敗：第 $LINENO 行（$BASH_COMMAND）" >&2' ERR
+export DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a
+# 整個腳本包在 main 函式裡：以 curl | bash 執行時，bash 會先讀完整份腳本，避免安裝過程中的指令讀走後續內容
+main() {
 REPO="jnweason/goldeneyes-app"
 IP="$(curl -fsS4 --max-time 8 https://api.ipify.org || hostname -I | awk '{print $1}')"
 DOMAIN="${GE_DOMAIN:-$(echo "$IP" | tr . -).sslip.io}"
@@ -196,3 +199,5 @@ echo " 網站：https://$DOMAIN/goldeneyes/"
 echo " App 伺服器網址：https://$DOMAIN/goldeneyes/"
 echo " 更新網站：ge-update　　匯入舊資料：ge-import 檔案.sql"
 echo "════════════════════════════════════════"
+}
+main "$@"
