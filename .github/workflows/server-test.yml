@@ -18,7 +18,8 @@ jobs:
           sudo GE_DOMAIN=ci-test.invalid GE_SKIP_UPGRADE=1 timeout 1200 bash -x server/install.sh 2>&1 | tee install.log
       - name: 驗證 API、資料庫、推播與 WebSocket
         run: |
-          set -e
+          exec > >(tee verify.log) 2>&1
+          set -ex
           H='Host: ci-test.invalid'
           api() { curl -fsS -X POST -H "$H" -H 'Content-Type: application/json' ${3:+-H "X-Token: $3"} -d "$2" "http://127.0.0.1/goldeneyes/api/?a=$1"; }
           api ping '{}'; echo
@@ -44,6 +45,7 @@ jobs:
         if: failure()
         run: |
           enc() { python3 -c "import sys;print(sys.stdin.read().replace('%','%25').replace('\r','').replace('\n','%0A'))"; }
+          echo "::error title=verify::$(tail -25 verify.log 2>/dev/null | cut -c1-250 | enc)"
           echo "::error title=last::$(tail -12 install.log | cut -c1-220 | enc)"
           echo "::error title=mysql::$( (sudo mysql -e 'select version()' 2>&1; sudo systemctl status mariadb --no-pager 2>&1 | tail -5) | enc)"
           echo "::error title=errors::$(grep -E '✗|ERROR|Error|error:|failed' install.log | grep -v '^+' | grep -v 'test failed' | tail -15 | enc)"
