@@ -2,6 +2,7 @@
 import UIKit
 import ARKit
 import CoreLocation
+import AVFoundation
 
 final class RadarViewController: UIViewController, ARSessionDelegate {
     // 感測與服務
@@ -14,6 +15,16 @@ final class RadarViewController: UIViewController, ARSessionDelegate {
     private let fusion = FusionEngine()
     private let push = PushClient()
     private var syncAgain = false
+    // GE-Sonar 聲波測距＋合成孔徑定位
+    private let sonar = SonarLink()
+    private var locators: [Int: PeerLocator] = [:]
+    private var sonarFails: [Int: Int] = [:]
+    private var noSonarUntil: [Int: Date] = [:]
+    private var lastSonarTry = Date.distantPast
+    private var lastMoveSent = Date.distantPast
+    private var lastMoveSpeed = -1.0
+    private var hints: [String] = []
+    private var loopsOn = false
     let sos = SOSService.shared
 
     // 狀態
@@ -68,10 +79,126 @@ final class RadarViewController: UIViewController, ARSessionDelegate {
         uwb.onLog = { [weak self] m in self?.toast(m) }
         location.start(); motion.start()
         sos.attach(location: location, ble: ble)
+
+        // 聲波測距：協調訊息經即時推播中繼（不經過 PHP，延遲 = 網路單程）
+        sonar.send = { [weak self] to, data in self?.push.relay(to: to, data: data) }
+        sonar.onRange = { [weak self] peer, d in self?.gotRange(peer, d) }
+        sonar.onFail = { [weak self] peer in
+            guard let s = self else { return }
+            s.sonarFails[peer, default: 0] += 1
+            if s.sonarFails[peer, default: 0] >= 4 { s.noSonarUntil[peer] = Date().addingTimeInterval(30); s.sonarFails[peer] = 0 }
+        }
+        push.onRelay = { [weak self] from, data in self?.sonar.handle(from: from, data: data) }
+        push.onRelayFail = { [weak self] to in self?.noSonarUntil[to] = Date().addingTimeInterval(20) }
+        push.onMove = { [weak self] from, sp in self?.locators[from]?.targetSpeed = Float(sp) + 0.03 }
+        let nc = NotificationCenter.default
+        nc.addObserver(self, selector: #selector(appBackground), name: UIApplication.didEnterBackgroundNotification, object: nil)
+        nc.addObserver(self, selector: #selector(appForeground), name: UIApplication.willEnterForegroundNotification, object: nil)
+    }
+
+    // MARK: - 背景執行
+    /// 允許背景執行：螢幕關閉或切到其他 App 時，持續定位、同步、即時推播、回應聲波測距與藍牙信標，讓附近的人能辨識你
+    @objc private func appBackground() {
+        if Config.bgAllowed && Config.token != nil { location.keepAlive(true) }
+        else { stopLoops(); SonarEngine.shared.stop() }
+    }
+    @objc private func appForeground() {
+        if !sos.active { location.keepAlive(false) }
+        if !loopsOn && view.window != nil && presentedViewController == nil { startLoops() }
+        if !SonarEngine.shared.running { startSonar() }
+    }
+    private func startSonar() {
+        AVAudioSession.sharedInstance().requestRecordPermission { ok in
+            DispatchQueue.main.async { if ok { SonarEngine.shared.start() } }
+        }
+    }
+    private func gotRange(_ peer: Int, _ d: Double) {
+        sonarFails[peer] = 0
+        guard let frame = arView.session.currentFrame else { return }
+        let T = frame.camera.transform
+        let L = locators[peer] ?? PeerLocator()
+        locators[peer] = L
+        L.addRange(Float(d), from: simd_float3(T.columns.3.x, T.columns.3.y, T.columns.3.z))
+    }
+    /// 每幀：排程測距、推進定位、用相機看到的人／車確認對方是誰
+    private func sonarTick(_ frame: ARFrame) {
+        let T = frame.camera.transform
+        let camPos = simd_float3(T.columns.3.x, T.columns.3.y, T.columns.3.z)
+        let nowD = Date(), now = CACurrentMediaTime()
+        let loc = location.location
+        // 1. 排程：一次量一位，未定位的人優先
+        if SonarEngine.shared.running, push.connected, !sonar.busy, nowD.timeIntervalSince(lastSonarTry) > 0.15 {
+            let cands = entities.filter { e in
+                guard e.movable, e.platform == "ios" || e.platform == "android" else { return false }
+                if let u = noSonarUntil[e.ref], u > nowD { return false }
+                if let r = uwb.readings[e.ref], nowD.timeIntervalSince(r.t) < 1.5, r.world != nil || r.direction != nil { return false }   // UWB 已精準
+                let bleSeen = e.bleEid.map { ble.sightings[UInt32(truncatingIfNeeded: $0)] != nil } ?? false
+                let gd = loc.map { Geo.distance($0.coordinate.latitude, $0.coordinate.longitude, e.lat, e.lon) } ?? 999
+                return bleSeen || gd < 60
+            }.sorted { a, b in
+                let la = locators[a.ref], lb = locators[b.ref]
+                let ca = la?.converged ?? false, cb = lb?.converged ?? false
+                if ca != cb { return !ca }
+                return (la?.lastRangeT ?? .distantPast) < (lb?.lastRangeT ?? .distantPast)
+            }
+            if let e = cands.first { lastSonarTry = nowD; sonar.range(peer: e.ref) }
+        }
+        // 2. 推進＋相機確認
+        for (ref, L) in locators {
+            if nowD.timeIntervalSince(L.lastRangeT) > 20 { locators[ref] = nil; continue }
+            L.predict()
+            guard let e = entities.first(where: { $0.ref == ref }) else { continue }
+            let cls = e.kind == "vehicle" ? "vehicle" : "person"
+            var best: (id: Int, m: Float, dir: simd_float3, depth: Float, lidar: Bool)? = nil
+            var second: Float = 0
+            for t in detector.tracks.values where t.cls == cls && t.hits >= 2 {
+                let v = t.pos - camPos
+                let hd = (v.x * v.x + v.z * v.z).squareRoot()
+                guard hd > 0.3 else { continue }
+                let dir = simd_float3(v.x / hd, 0, v.z / hd)
+                let depth = Float(t.depth)
+                let m = L.mass(dir: dir, from: camPos, tolDeg: 7, depth: depth, depthTol: t.lidar ? 0.5 : max(1.0, 0.45 * depth))
+                if m > (best?.m ?? 0) { second = best?.m ?? 0; best = (t.id, m, dir, depth, t.lidar) } else if m > second { second = m }
+            }
+            if let b = best {
+                let lidarMatch = b.lidar && abs(b.depth - L.lastRange) < 0.4
+                let thr: Float = lidarMatch ? 0.02 : 0.1
+                // 唯一且足夠可信：已大致定位（不確定 < 1.5 m）或 LiDAR 距離與聲波距離吻合
+                if b.m > thr, b.m > 4 * second, L.spread < 1.5 || lidarMatch {
+                    L.addBearing(dir: b.dir, from: camPos, sigmaDeg: 3, depth: b.lidar ? b.depth : nil, depthSigma: 0.3)
+                    L.boundTrack = b.id; L.boundT = now
+                }
+            }
+            if let bt = L.boundTrack, detector.tracks[bt] == nil || now - L.boundT > 2.5 { L.boundTrack = nil }
+        }
+        // 3. 狀態提示（不顯示錯誤標籤，改提示使用者怎麼做）
+        var h: [String] = []
+        for (ref, L) in locators where !L.converged && L.boundTrack == nil {
+            if let e = entities.first(where: { $0.ref == ref }) { h.append("\(e.name) \(String(format: "%.1f", L.lastRange))m 定位中（左右移動手機）") }
+        }
+        hints = h
+        // 4. 告訴附近的人「我正在走／停下」（讓他們預測我的位置）
+        let sp = motion.walkSpeed
+        if push.connected, nowD.timeIntervalSince(lastMoveSent) > (abs(sp - lastMoveSpeed) > 0.3 ? 0.5 : 3) {
+            push.sendMove(speed: sp); lastMoveSent = nowD; lastMoveSpeed = sp
+        }
+    }
+    private var sonarViews: [Int: SonarView] {
+        var out: [Int: SonarView] = [:]
+        for (ref, L) in locators where L.ranges > 0 {
+            out[ref] = SonarView(converged: L.converged, mean: L.mean, range: L.lastRange, spread: L.spread, bound: L.boundTrack)
+        }
+        return out
     }
 
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
+        if !loopsOn { startLoops() }
+        startSonar()
+        if sos.active { openPanel("sos") }
+    }
+    private func startLoops() {
+        loopsOn = true
         runAR()
         link = CADisplayLink(target: self, selector: #selector(tick)); link?.preferredFramesPerSecond = 30
         link?.add(to: .main, forMode: .common)
@@ -90,13 +217,12 @@ final class RadarViewController: UIViewController, ARSessionDelegate {
         gaitTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in self?.evaluateGait() }
         codeTimer = Timer.scheduledTimer(withTimeInterval: 240, repeats: true) { [weak self] _ in self?.refreshEid() }
         doSync(); refreshEid()
-        if sos.active { openPanel("sos") }
     }
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
         if presentedViewController == nil { stopLoops() }
     }
-    private func stopLoops() { link?.invalidate(); syncTimer?.invalidate(); gaitTimer?.invalidate(); codeTimer?.invalidate(); push.stop() }
+    private func stopLoops() { loopsOn = false; link?.invalidate(); syncTimer?.invalidate(); gaitTimer?.invalidate(); codeTimer?.invalidate(); push.stop() }
 
     private func runAR() {
         guard ARWorldTrackingConfiguration.isSupported else { toast("此裝置不支援 AR，氣泡將以方位顯示"); return }
@@ -232,8 +358,10 @@ final class RadarViewController: UIViewController, ARSessionDelegate {
         detector.predict(frame: frame, viewSize: size)      // 每幀依相機轉動與目標速度更新框：標籤即時跟隨
         // 人、車、裝置、求救一律即時顯示；店家與大樓由「顯示附近」控制
         let shown = showNearby ? entities : entities.filter { $0.kind != "merchant" && $0.kind != "building" }
+        sonarTick(frame)
         let (places, near, edges) = fusion.place(entities: shown, frame: frame, viewSize: size, fy: detector.fyView, tracks: detector.tracks,
-                                                 uwb: uwb.readings, ble: ble.sightings, myLoc: location.location, heading: location.heading)
+                                                 uwb: uwb.readings, ble: ble.sightings, myLoc: location.location, heading: location.heading,
+                                                 sonar: sonarViews)
         renderBubbles(places)
         renderNear(showNearby ? near : near.filter { $0.entity.kind == "sos" })
         renderEdges(showNearby ? edges : edges.filter { $0.entity.kind == "sos" })
@@ -250,7 +378,9 @@ final class RadarViewController: UIViewController, ARSessionDelegate {
         if let ms = NetStats.shared.avg { st.append("伺服器 \(Int(ms)) ms") }
         if push.connected { st.append("⚡即時") }
         if !showNearby { st.append("附近清單已隱藏") }
+        if SonarEngine.shared.running { st.append("聲波 \(sonar.stats.ok)") }
         if let e = syncError { st.append("同步失敗：\(e)") }
+        if let h = hints.first { st.append(h) }
         statusLbl.text = st.joined(separator: " · ")
         statusLbl.backgroundColor = syncError != nil ? UIColor.systemRed.withAlphaComponent(0.85) : UIColor.black.withAlphaComponent(0.55)
     }
@@ -438,9 +568,16 @@ final class RadarViewController: UIViewController, ARSessionDelegate {
             let bleS = e.bleEid.flatMap { ble.sightings[UInt32(truncatingIfNeeded: $0)] }
             let u = (e.platform == "ios" && e.uwb) ? uwb.describe(e.ref) : (nil, e.platform == "ios" ? "對方手機沒有 UWB" : e.platform == "android" ? "對方是 Android（iPhone↔Android 無 UWB 互通）" : "對方用網頁版")
             let m = fusion.lastMethod[e.id]?.rawValue ?? "附近列"
-            peers.append(row(u.0 == true ? true : (bleS != nil ? nil : false), "\(e.name)：目前以「\(m)」顯示",
-                             "平台 \(e.platform) · GPS 距離 \(gd < 0 ? "?" : String(si(gd)))m · 藍牙 \(bleS.map { String(format: "%.1fm", $0.dist) } ?? "未偵測") · UWB \(u.1)"))
+            var son = "聲波：未量測"
+            if let L = locators[e.ref] {
+                son = String(format: "聲波 %.2fm · 量測 %d 次 · 不確定 ±%.1fm · 移動基線 %.1fm", L.lastRange, L.ranges, L.spread, L.baseline) + (L.converged ? " · 已定位" : " · 定位中") + (L.boundTrack != nil ? " · 已對應畫面人物" : "")
+            } else if let u = noSonarUntil[e.ref], u > Date() { son = "聲波：對方未回應（對方需 1.5 版以上並允許麥克風）" }
+            peers.append(row(u.0 == true || locators[e.ref]?.converged == true ? true : (bleS != nil ? nil : false), "\(e.name)：目前以「\(m)」顯示",
+                             "平台 \(e.platform) · GPS 距離 \(gd < 0 ? "?" : String(si(gd)))m · 藍牙 \(bleS.map { String(format: "%.1fm", $0.dist) } ?? "未偵測") · UWB \(u.1) · \(son)"))
         }
+        let se = SonarEngine.shared
+        rows.append(row(se.running ? true : false, se.running ? "聲波測距：運作中（取樣 \(Int(se.fs)) Hz）" : "聲波測距：未啟動",
+                        se.error ?? "成功 \(sonar.stats.ok) 次 · 失敗 \(sonar.stats.fail) 次 · 替別人回應 \(sonar.stats.served) 次 · 背景執行 \(Config.bgAllowed ? "允許" : "不允許")"))
         rows.append(row(push.connected ? true : (push.unavailable ? nil : false), push.connected ? "即時推播：已連線（有人移動會立即更新）" : push.unavailable ? "即時推播：這台伺服器不支援（共享主機），改用每 1–2 秒同步" : "即時推播：連線中…", ""))
         return ["rows": rows, "peers": peers, "net": NetStats.shared.dict, "app_ver": Config.version]
     }

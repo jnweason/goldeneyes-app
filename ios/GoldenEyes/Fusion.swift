@@ -14,8 +14,17 @@ import simd
 import UIKit
 
 enum PlaceMethod: String {
-    case uwbWorld = "UWB 精準", uwbDir = "UWB 測向", uwbVision = "UWB＋影像", gait = "步態比對", vision = "影像鎖定", single = "近距推定", gps = "GPS"
-    var verified: Bool { self == .uwbWorld || self == .uwbDir || self == .uwbVision || self == .gait }
+    case uwbWorld = "UWB 精準", uwbDir = "UWB 測向", uwbVision = "UWB＋影像", sonar = "聲波定位", gait = "步態比對", vision = "影像鎖定", single = "近距推定", gps = "GPS"
+    var verified: Bool { self == .uwbWorld || self == .uwbDir || self == .uwbVision || self == .sonar || self == .gait }
+}
+
+/// 聲波合成孔徑定位的結果（每幀由雷達畫面提供）
+struct SonarView {
+    let converged: Bool
+    let mean: simd_float2          // AR 世界水平位置 (x, z)
+    let range: Float
+    let spread: Float
+    let bound: Int?                // 已確認對應的人／車框
 }
 
 struct Placement {
@@ -97,7 +106,8 @@ final class FusionEngine {
 
     /// 每幀呼叫：算出畫面位置
     func place(entities: [Entity], frame: ARFrame, viewSize: CGSize, fy: Double, tracks: [Int: PersonTrack],
-               uwb: [Int: UWBReading], ble: [UInt32: BLESighting], myLoc: CLLocation?, heading: Double?) -> ([Placement], [NearItem], [EdgeItem]) {
+               uwb: [Int: UWBReading], ble: [UInt32: BLESighting], myLoc: CLLocation?, heading: Double?,
+               sonar: [Int: SonarView] = [:]) -> ([Placement], [NearItem], [EdgeItem]) {
         var out: [Placement] = [], near: [NearItem] = [], edges: [EdgeItem] = []
         let cam = frame.camera, T = cam.transform
         let camPos = simd_float3(T.columns.3.x, T.columns.3.y, T.columns.3.z)
@@ -166,10 +176,28 @@ final class FusionEngine {
                 if let tr = findBox(near: nil, cls: cls, dist: dist, gateX: 0, requireUnique: true) { claimed.insert(tr.id); put(e, head(tr), dist, .uwbVision, true); continue }
                 near.append(NearItem(entity: e, distance: dist, source: "UWB \(String(format: "%.1f", dist))m（左右移動手機以取得方向）")); continue
             }
-            // ④⑥ 步態／近距推定
-            if let tid = gaitBind[e.ref] ?? singleBind[e.ref], let tr = tracks[tid], !claimed.contains(tid) {
+            // ③½ GE-Sonar 聲波合成孔徑定位（iPhone↔Android、手機在口袋或包包裡也可）
+            if let sv = sonar[e.ref] {
+                if let tid = sv.bound, let tr = tracks[tid], !claimed.contains(tid) {
+                    claimed.insert(tid); put(e, head(tr), Double(sv.range), .sonar, true); continue
+                }
+                if sv.converged {
+                    let p = simd_float3(sv.mean.x, camPos.y + 0.25, sv.mean.y)
+                    guard var pt = screen(p, e, Double(sv.range)) else { continue }
+                    let ang = max(0.06, Double(atan2(sv.spread, max(sv.range, 0.5))) * 1.5)
+                    var onBox = false
+                    if let tr = findBox(near: pt, cls: cls, dist: Double(sv.range), gateX: CGFloat(f * tan(ang)), requireUnique: true) {
+                        claimed.insert(tr.id); pt = head(tr); onBox = true
+                    }
+                    put(e, pt, Double(sv.range), .sonar, onBox); continue
+                }
+                // 有聲波距離但方向尚未確定：不顯示（絕不用 GPS 亂貼），由狀態列提示使用者移動手機
+                near.append(NearItem(entity: e, distance: Double(sv.range), source: "聲波 \(String(format: "%.1f", sv.range))m 定位中")); continue
+            }
+            // ④ 步態比對（對方正在走路）
+            if let tid = gaitBind[e.ref], let tr = tracks[tid], !claimed.contains(tid) {
                 claimed.insert(tid)
-                put(e, head(tr), tr.depth > 0 ? tr.depth : gd, gaitBind[e.ref] != nil ? .gait : .single, true); continue
+                put(e, head(tr), tr.depth > 0 ? tr.depth : gd, .gait, true); continue
             }
             let ble1 = e.bleEid.flatMap { ble[UInt32(truncatingIfNeeded: $0)] }
             let sigma = max(5, hypot(myLoc?.horizontalAccuracy ?? 20, e.acc))
@@ -184,23 +212,25 @@ final class FusionEngine {
             let a = Float(-rel * .pi / 180)
             let rot = simd_float3(fwd.x * cos(a) + fwd.z * sin(a), 0, -fwd.x * sin(a) + fwd.z * cos(a))
             let dd = Float(min(gd, 80)), h: Float = e.kind == "merchant" ? 2.5 : (e.kind == "building" ? 8 : (e.movable ? 0.3 : 0.8))
-            let estD = ble1?.dist ?? gd
-            // 太近：GPS 方向不可信 → 「附近」列（除非影像可唯一鎖定）
-            let tooClose = e.movable && (gd < max(8, 0.9 * sigma) || (ble1.map { $0.dist < 10 } ?? false))
+            // v1.5：人／車／裝置只有在 GPS「方向誤差夠小」時才用 GPS 顯示。
+            // 藍牙偵測得到 → 一定就在附近（GPS 室內可能偏差上百公尺，例如顯示 130 m 但人就在旁邊）→ 不用 GPS 方向
+            let coneDeg = atan2(sigma, max(gd, 1)) * 180 / .pi
+            if e.movable && (ble1 != nil || gd < 15 || coneDeg > 20) {
+                near.append(NearItem(entity: e, distance: ble1?.dist ?? gd, source: ble1 != nil ? "藍牙（方向未知）" : "GPS 誤差大")); continue
+            }
             guard let gp = screen(camPos + rot * dd + up * (h * dd / max(Float(gd), 1)), e, gd) else { continue }
-            // ⑤ 影像鎖定：誤差錐內、距離吻合的人／車框
+            // ⑤ 影像鎖定：GPS 誤差錐（≤ 20°）內、距離吻合的唯一人／車框
             if e.movable {
-                let coneDeg = min(60, atan2(sigma, max(gd, 1)) * 180 / .pi + 4)
-                let gate = CGFloat(f * tan(coneDeg * .pi / 180))
+                let gate = CGFloat(f * tan((coneDeg + 3) * .pi / 180))
                 var tr: PersonTrack? = nil
                 if let lb = lockBind[e.id], now - lb.t < 3, let t0 = tracks[lb.tid], !claimed.contains(t0.id),
                    abs(t0.rect.midX - gp.x) < gate * 1.5 + t0.rect.width / 2 { tr = t0 }       // 黏著：維持上一次的框
-                if tr == nil { tr = findBox(near: tooClose ? nil : gp, cls: cls, dist: estD, gateX: gate, requireUnique: tooClose || gd < 25) }
+                if tr == nil { tr = findBox(near: gp, cls: cls, dist: gd, gateX: gate, requireUnique: true) }
                 if let t = tr {
                     claimed.insert(t.id); lockBind[e.id] = (t.id, now)
-                    put(e, head(t), t.depth > 0 ? t.depth : estD, .vision, true); continue
+                    put(e, head(t), t.depth > 0 ? t.depth : gd, .vision, true); continue
                 }
-                if tooClose { near.append(NearItem(entity: e, distance: estD, source: ble1 != nil ? "藍牙" : "GPS")); continue }
+                if coneDeg > 10 { near.append(NearItem(entity: e, distance: gd, source: "GPS 誤差大")); continue }
             }
             put(e, gp, gd, .gps, false)
         }

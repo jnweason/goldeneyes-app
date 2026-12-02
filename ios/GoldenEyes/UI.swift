@@ -213,22 +213,27 @@ final class WebPanelController: UIViewController, WKScriptMessageHandler, WKNavi
             var top: CGFloat = 0
             if panel == "me" {
                 // 原生開關：不受網站版本影響，一定看得到
-                let bar = UIView(frame: CGRect(x: 0, y: 0, width: view.bounds.width, height: 74))
+                let bar = UIView(frame: CGRect(x: 0, y: 0, width: view.bounds.width, height: 150))
                 bar.autoresizingMask = [.flexibleWidth]
                 bar.backgroundColor = UIColor(red: 0.98, green: 0.97, blue: 0.94, alpha: 1)
-                let t = UILabel(); t.text = "顯示附近"; t.font = .systemFont(ofSize: 17, weight: .bold); t.textColor = UIColor(white: 0.1, alpha: 1)
-                let s = UILabel(); s.text = "附近清單、側邊提示、店家與大樓（人與車一律顯示）"; s.font = .systemFont(ofSize: 12); s.textColor = UIColor(white: 0.4, alpha: 1); s.numberOfLines = 2
-                nearSwitch.isOn = showNearbyState; nearSwitch.onTintColor = UIColor(red: 0.79, green: 0.59, blue: 0.11, alpha: 1)
+                func row(_ title: String, _ sub: String, _ sw: UISwitch, y: CGFloat) {
+                    let t = UILabel(frame: CGRect(x: 18, y: y + 12, width: bar.bounds.width - 100, height: 22)); t.text = title
+                    t.font = .systemFont(ofSize: 17, weight: .bold); t.textColor = UIColor(white: 0.1, alpha: 1); t.autoresizingMask = [.flexibleWidth]
+                    let s = UILabel(frame: CGRect(x: 18, y: y + 35, width: bar.bounds.width - 100, height: 34)); s.text = sub
+                    s.font = .systemFont(ofSize: 12); s.textColor = UIColor(white: 0.4, alpha: 1); s.numberOfLines = 2; s.autoresizingMask = [.flexibleWidth]
+                    sw.onTintColor = UIColor(red: 0.79, green: 0.59, blue: 0.11, alpha: 1)
+                    sw.frame.origin = CGPoint(x: bar.bounds.width - 18 - 51, y: y + 22); sw.autoresizingMask = [.flexibleLeftMargin]
+                    [t, s, sw].forEach { bar.addSubview($0) }
+                }
+                nearSwitch.isOn = showNearbyState
                 nearSwitch.addAction(UIAction { [weak self] _ in guard let me = self else { return }; me.onShowNearby?(me.nearSwitch.isOn) }, for: .valueChanged)
-                [t, s, nearSwitch].forEach { $0.translatesAutoresizingMaskIntoConstraints = false; bar.addSubview($0) }
-                let line = UIView(); line.backgroundColor = UIColor(white: 0.85, alpha: 1); line.translatesAutoresizingMaskIntoConstraints = false; bar.addSubview(line)
-                NSLayoutConstraint.activate([
-                    t.leadingAnchor.constraint(equalTo: bar.leadingAnchor, constant: 18), t.topAnchor.constraint(equalTo: bar.topAnchor, constant: 18),
-                    s.leadingAnchor.constraint(equalTo: t.leadingAnchor), s.topAnchor.constraint(equalTo: t.bottomAnchor, constant: 2), s.trailingAnchor.constraint(equalTo: nearSwitch.leadingAnchor, constant: -10),
-                    nearSwitch.trailingAnchor.constraint(equalTo: bar.trailingAnchor, constant: -18), nearSwitch.centerYAnchor.constraint(equalTo: bar.centerYAnchor, constant: 4),
-                    line.leadingAnchor.constraint(equalTo: bar.leadingAnchor), line.trailingAnchor.constraint(equalTo: bar.trailingAnchor), line.bottomAnchor.constraint(equalTo: bar.bottomAnchor), line.heightAnchor.constraint(equalToConstant: 1),
-                ])
-                view.addSubview(bar); top = 74
+                row("顯示附近", "附近清單、側邊提示、店家與大樓（人與車一律顯示）", nearSwitch, y: 0)
+                let bgSwitch = UISwitch(); bgSwitch.isOn = Config.bgAllowed
+                bgSwitch.addAction(UIAction { [weak bgSwitch] _ in Config.bgAllowed = bgSwitch?.isOn ?? true }, for: .valueChanged)
+                row("背景執行", "螢幕關閉、手機放口袋或使用其他 App 時，仍讓附近的人準確辨識你（使用聲波測距與定位，較耗電）", bgSwitch, y: 74)
+                let line = UIView(frame: CGRect(x: 0, y: 149, width: bar.bounds.width, height: 1)); line.backgroundColor = UIColor(white: 0.85, alpha: 1); line.autoresizingMask = [.flexibleWidth]
+                bar.addSubview(line)
+                view.addSubview(bar); top = 150
             }
             web.frame = CGRect(x: 0, y: top, width: view.bounds.width, height: view.bounds.height - top)
             web.autoresizingMask = [.flexibleWidth, .flexibleHeight]

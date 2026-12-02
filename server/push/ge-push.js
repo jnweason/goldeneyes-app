@@ -71,6 +71,34 @@ function handle(ev) {
   else if (ev.t === 'sos' && isFinite(ev.lat)) around({ lat: +ev.lat, lon: +ev.lon }, SOS_M, uid, 'sos');
 }
 
+// ── App 之間的即時中繼（聲波測距協調、移動狀態），不經過 PHP，延遲只有網路單程 ──
+const RELAY_M = 3000;        // 只允許 3 km 內的用戶互相中繼（防濫用）
+const MV_M = 200;            // 移動狀態只送給 200 m 內的人
+function nearEnough(a, b, m) { const p = pos.get(a), q = pos.get(b); return !p || !q || dist(p, q) <= m; }
+function onClient(c, m) {
+  if (!m || typeof m !== 'object') return;
+  const now = Date.now();
+  c.rate = (c.rate || 0) * Math.exp(-(now - (c.rateT || now)) / 1000) + 1; c.rateT = now;
+  if (c.rate > 40) return;                                   // 每秒最多約 40 則
+  if (m.t === 'ping') return send(c, { t: 'pong', ts: m.ts });
+  if (m.t === 'relay' && Number.isInteger(m.to) && m.to !== c.uid && m.data && JSON.stringify(m.data).length < 2000) {
+    if (!nearEnough(c.uid, m.to, RELAY_M)) return;
+    const set = socks.get(m.to); if (!set) return send(c, { t: 'relay_fail', to: m.to, data: m.data });
+    stats.relay = (stats.relay || 0) + 1;
+    for (const x of set) send(x, { t: 'relay', from: c.uid, data: m.data });
+    return;
+  }
+  if (m.t === 'mv') {
+    const p = pos.get(c.uid); if (!p) return;
+    const msg = { t: 'mv', from: c.uid, sp: +m.sp || 0, st: +m.st || 0 };
+    for (const [uid, set] of socks) {
+      if (uid === c.uid) continue;
+      const q = pos.get(uid); if (!q || dist(p, q) > MV_M) continue;
+      for (const x of set) send(x, msg);
+    }
+  }
+}
+
 const server = http.createServer((req, res) => {
   if (req.method === 'POST' && req.url === '/notify') {
     if (req.headers['x-secret'] !== SECRET) { res.writeHead(403); return res.end(); }
@@ -118,7 +146,7 @@ server.on('upgrade', (req, sock) => {
       buf = buf.subarray(need);
       if (op === 8) { sock.end(Buffer.from([0x88, 0])); return; }
       if (op === 9) { const h = Buffer.from([0x8A, data.length]); try { sock.write(Buffer.concat([h, data])); } catch {} }
-      if (op === 1) { try { const m = JSON.parse(data.toString()); if (m.t === 'ping') send(c, { t: 'pong' }); } catch {} }
+      if (op === 1) { try { onClient(c, JSON.parse(data.toString())); } catch {} }
     }
   });
   const drop = () => { c.dead = true; clearTimeout(c.timer); const s = socks.get(c.uid); if (s) { s.delete(c); if (!s.size) socks.delete(c.uid); } };

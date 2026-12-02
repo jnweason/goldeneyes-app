@@ -4,6 +4,11 @@ import Foundation
 
 final class PushClient: NSObject {
     var onPoke: (([String]) -> Void)?
+    /// App 之間的即時中繼訊息（聲波測距協調）
+    var onRelay: ((Int, [String: Any]) -> Void)?
+    var onRelayFail: ((Int) -> Void)?
+    /// 附近用戶的移動狀態（速度 m/s）
+    var onMove: ((Int, Double) -> Void)?
     private(set) var connected = false
     private(set) var unavailable = false
     private var task: URLSessionWebSocketTask?
@@ -18,6 +23,14 @@ final class PushClient: NSObject {
         stopped = true; connected = false
         task?.cancel(with: .goingAway, reason: nil); task = nil
     }
+
+    /// 傳送 JSON 給推播伺服器
+    func sendJSON(_ obj: [String: Any]) {
+        guard connected, let ws = task, let d = try? JSONSerialization.data(withJSONObject: obj), let s = String(data: d, encoding: .utf8) else { return }
+        ws.send(.string(s)) { _ in }
+    }
+    func relay(to: Int, data: [String: Any]) { sendJSON(["t": "relay", "to": to, "data": data]) }
+    func sendMove(speed: Double) { sendJSON(["t": "mv", "sp": (speed * 100).rounded() / 100]) }
 
     private func connect() {
         guard !stopped, task == nil, !connecting else { return }
@@ -51,8 +64,16 @@ final class PushClient: NSObject {
                 case .success(let m):
                     self.connected = true; self.backoff = 1
                     if case .string(let s) = m, let data = s.data(using: .utf8),
-                       let j = try? JSONSerialization.jsonObject(with: data) as? [String: Any], (j["t"] as? String) == "poke" {
-                        self.onPoke?(j["why"] as? [String] ?? [])
+                       let j = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                        let t = j["t"] as? String ?? ""
+                        let from = (j["from"] as? NSNumber)?.intValue ?? 0
+                        switch t {
+                        case "poke": self.onPoke?(j["why"] as? [String] ?? [])
+                        case "relay": if let d = j["data"] as? [String: Any] { self.onRelay?(from, d) }
+                        case "relay_fail": if let to = (j["to"] as? NSNumber)?.intValue { self.onRelayFail?(to) }
+                        case "mv": self.onMove?(from, (j["sp"] as? NSNumber)?.doubleValue ?? 0)
+                        default: break
+                        }
                     }
                     if Date() > self.expiresAt {        // 票證快到期：換新連線
                         ws.cancel(with: .goingAway, reason: nil); self.task = nil; self.connected = false; self.connect()

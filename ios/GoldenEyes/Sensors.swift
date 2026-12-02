@@ -23,6 +23,12 @@ final class LocationService: NSObject, CLLocationManagerDelegate {
         lm.startUpdatingLocation()
         if CLLocationManager.headingAvailable() { lm.startUpdatingHeading() }
     }
+    /// 背景執行（使用者允許時）：螢幕關閉或切到其他 App 仍持續定位，讓附近的人能辨識你
+    func keepAlive(_ on: Bool) {
+        lm.allowsBackgroundLocationUpdates = on
+        lm.pausesLocationUpdatesAutomatically = !on
+        lm.showsBackgroundLocationIndicator = on
+    }
     /// 緊急求救時：背景持續定位（讓 App 在背景仍能送出求救心跳）
     func setBackground(_ on: Bool) {
         if on { lm.requestAlwaysAuthorization() }
@@ -60,6 +66,16 @@ final class MotionService {
                 self.lastT = Date().timeIntervalSince1970 * 1000
             }
         }
+    }
+    /// 步行速度估計（m/s）：最近 4 秒的步數 × 步長 0.7 m（給附近的人預測你的移動）
+    var walkSpeed: Double {
+        guard buf.count >= 20 else { return 0 }
+        let m = buf.reduce(0, +) / Double(buf.count)
+        var steps = 0, above = false
+        for v in buf { let x = v - m; if !above && x > 0.9 { steps += 1; above = true } else if above && x < 0 { above = false } }
+        let sec = Double(buf.count) / 10
+        let rate = Double(steps) / sec
+        return rate >= 0.8 && rate <= 3.5 ? rate * 0.7 : 0
     }
     /// 上傳格式：40 個整數（×10），以逗號分隔
     var encoded: String? {

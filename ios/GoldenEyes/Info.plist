@@ -24,7 +24,7 @@
 	<key>NSNearbyInteractionAllowOnceUsageDescription</key><string>黃金瞳使用 UWB 超寬頻精準測量附近黃金瞳用戶的距離與方向。</string>
 	<key>NSBluetoothAlwaysUsageDescription</key><string>黃金瞳透過藍牙辨識附近的黃金瞳用戶，並在緊急求救時發出信標讓救援者找到你。</string>
 	<key>NSMotionUsageDescription</key><string>黃金瞳使用動作感測比對走路節奏，判斷畫面中哪一位是你要找的人。</string>
-	<key>NSMicrophoneUsageDescription</key><string>聲波搜尋功能需要使用麥克風偵測求救警報聲。</string>
-	<key>UIBackgroundModes</key><array><string>location</string><string>bluetooth-central</string><string>bluetooth-peripheral</string></array>
+	<key>NSMicrophoneUsageDescription</key><string>黃金瞳用手機喇叭與麥克風發出、接收高頻聲波，測量你與附近用戶的精確距離（聲音只在手機內比對，不會錄音或上傳），也用於偵測求救警報聲。</string>
+	<key>UIBackgroundModes</key><array><string>audio</string><string>location</string><string>bluetooth-central</string><string>bluetooth-peripheral</string></array>
 </dict>
 </plist>
