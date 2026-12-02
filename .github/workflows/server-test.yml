@@ -13,7 +13,7 @@ jobs:
           sudo systemctl stop mysql 2>/dev/null || true
           sudo apt-get remove -y --purge mysql-server mysql-client mysql-common 'mysql-server-*' 'mysql-client-*' >/dev/null 2>&1 || true
           sudo rm -rf /etc/mysql /var/lib/mysql
-          sudo GE_DOMAIN=ci-test.invalid bash server/install.sh 2>&1 | tee install.log
+          sudo GE_DOMAIN=ci-test.invalid GE_SKIP_UPGRADE=1 timeout 1200 bash -x server/install.sh 2>&1 | tee install.log
       - name: 驗證 API、資料庫、推播與 WebSocket
         run: |
           set -e

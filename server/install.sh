@@ -19,7 +19,7 @@ grep -q "goldeneyes" /etc/hosts || echo "127.0.1.1 goldeneyes" >> /etc/hosts
 
 say "1/9 系統更新與套件安裝（約 3–6 分鐘）"
 apt-get update -y
-apt-get -o Dpkg::Options::=--force-confold upgrade -y
+[ -n "${GE_SKIP_UPGRADE:-}" ] || apt-get -o Dpkg::Options::=--force-confold upgrade -y
 apt-get install -y nginx mariadb-server php8.3-fpm php8.3-mysql php8.3-mbstring php8.3-curl php8.3-xml php8.3-zip php8.3-opcache \
   nodejs certbot python3-certbot-nginx ufw fail2ban unattended-upgrades rsync curl tar gzip
 
