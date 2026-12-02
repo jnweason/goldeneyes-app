@@ -11,6 +11,11 @@ import java.util.concurrent.TimeUnit
 
 class PushClient(private val scope: CoroutineScope) {
     var onPoke: (() -> Unit)? = null
+    /** App 之間的即時中繼（聲波測距協調） */
+    var onRelay: ((Int, Map<String, Any?>) -> Unit)? = null
+    var onRelayFail: ((Int) -> Unit)? = null
+    /** 附近用戶移動狀態（m/s） */
+    var onMove: ((Int, Double) -> Unit)? = null
     @Volatile var connected = false; private set
     @Volatile var unavailable = false; private set
     private val client = OkHttpClient.Builder().pingInterval(25, TimeUnit.SECONDS).readTimeout(0, TimeUnit.MILLISECONDS).build()
@@ -25,6 +30,10 @@ class PushClient(private val scope: CoroutineScope) {
 
     private fun retry(ms: Long) { main.postDelayed({ connect() }, ms) }
 
+    fun sendJSON(o: JSONObject) { if (connected) ws?.send(o.toString()) }
+    fun relay(to: Int, data: Map<String, Any>) { sendJSON(JSONObject().put("t", "relay").put("to", to).put("data", JSONObject(data))) }
+    fun sendMove(speed: Double) { sendJSON(JSONObject().put("t", "mv").put("sp", Math.round(speed * 100) / 100.0)) }
+
     private fun connect() {
         if (stopped || ws != null || connecting) return
         connecting = true
@@ -37,8 +46,17 @@ class PushClient(private val scope: CoroutineScope) {
                 ws = client.newWebSocket(req, object : WebSocketListener() {
                     override fun onOpen(w: WebSocket, r: Response) { main.post { connected = true; backoff = 1000L } }
                     override fun onMessage(w: WebSocket, text: String) {
-                        val t = try { JSONObject(text).optString("t") } catch (e: Exception) { "" }
-                        if (t == "poke") main.post { onPoke?.invoke() }
+                        val j = try { JSONObject(text) } catch (e: Exception) { return }
+                        val from = j.optInt("from")
+                        when (j.optString("t")) {
+                            "poke" -> main.post { onPoke?.invoke() }
+                            "relay" -> j.optJSONObject("data")?.let { d ->
+                                val m = HashMap<String, Any?>(); d.keys().forEach { k -> m[k] = d.opt(k) }
+                                main.post { onRelay?.invoke(from, m) }
+                            }
+                            "relay_fail" -> { val to = j.optInt("to"); main.post { onRelayFail?.invoke(to) } }
+                            "mv" -> { val sp = j.optDouble("sp", 0.0); main.post { onMove?.invoke(from, sp) } }
+                        }
                     }
                     override fun onClosed(w: WebSocket, code: Int, reason: String) { lost(w) }
                     override fun onFailure(w: WebSocket, t: Throwable, r: Response?) { lost(w) }

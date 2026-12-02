@@ -65,6 +65,14 @@ class WebPanelActivity : AppCompatActivity() {
             nearSwitch = androidx.appcompat.widget.SwitchCompat(this).apply { isChecked = Config.showNearby; setOnCheckedChangeListener { _, on -> Config.showNearby = on } }
             bar.addView(nearSwitch)
             root.addView(bar)
+            // 背景執行開關
+            val bar2 = android.widget.LinearLayout(this).apply { orientation = android.widget.LinearLayout.HORIZONTAL; gravity = android.view.Gravity.CENTER_VERTICAL; setPadding((18 * dp).toInt(), (4 * dp).toInt(), (18 * dp).toInt(), (12 * dp).toInt()) }
+            val txt2 = android.widget.LinearLayout(this).apply { orientation = android.widget.LinearLayout.VERTICAL }
+            txt2.addView(android.widget.TextView(this).apply { text = "背景執行"; textSize = 17f; setTypeface(null, android.graphics.Typeface.BOLD); setTextColor(0xFF1A1A1A.toInt()) })
+            txt2.addView(android.widget.TextView(this).apply { text = "螢幕關閉、手機放口袋或使用其他 App 時，仍讓附近的人準確辨識你（使用聲波測距與定位，較耗電）"; textSize = 12f; setTextColor(0xFF666666.toInt()) })
+            bar2.addView(txt2, android.widget.LinearLayout.LayoutParams(0, android.view.ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            bar2.addView(androidx.appcompat.widget.SwitchCompat(this).apply { isChecked = Config.bgAllowed; setOnCheckedChangeListener { _, on -> Config.bgAllowed = on; if (!on) BgService.stop(this@WebPanelActivity) } })
+            root.addView(bar2)
             root.addView(android.view.View(this).apply { setBackgroundColor(0xFFDDDDDD.toInt()) }, android.widget.LinearLayout.LayoutParams(-1, (1 * dp).toInt()))
             root.addView(web, android.widget.LinearLayout.LayoutParams(-1, 0, 1f))
             setContentView(root)

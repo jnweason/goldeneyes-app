@@ -8,7 +8,7 @@ import android.location.Location
 import kotlin.math.*
 
 enum class PlaceMethod(val label: String, val verified: Boolean) {
-    UWB("UWB 測向", true), UWB_VISION("UWB＋影像", true), GAIT("步態比對", true), VISION("影像鎖定", false), SINGLE("近距推定", false), GPS("GPS", false)
+    UWB("UWB 測向", true), UWB_VISION("UWB＋影像", true), SONAR("聲波定位", true), GAIT("步態比對", true), VISION("影像鎖定", false), SINGLE("近距推定", false), GPS("GPS", false)
 }
 data class Placement(val entity: Entity, val point: PointF, val distance: Double, val method: PlaceMethod)
 data class NearItem(val entity: Entity, val distance: Double, val source: String)
@@ -20,6 +20,7 @@ class FusionEngine {
     var gaitBind: Map<Int, Int> = emptyMap(); private set
     var singleBind: Map<Int, Int> = emptyMap(); private set
     private val lockBind = HashMap<String, Pair<Int, Long>>()
+    private val sonarBind = HashMap<Int, Pair<Int, Long>>()
     private val smooth = HashMap<String, Triple<Double, Double, Long>>()
     val lastMethod = HashMap<String, String>()
     var serverOffsetMs = 0.0
@@ -87,7 +88,8 @@ class FusionEngine {
 
     /** 每幀：算出畫面位置。rot = 裝置→世界(東北上) 旋轉矩陣；f = 畫面焦距（像素） */
     fun place(entities: List<Entity>, w: Int, h: Int, f: Double, rot: FloatArray?, tracks: Map<Int, PersonTrack>,
-              uwb: Map<Int, UwbReading>, ble: Map<Int, BleSighting>, myLoc: Location?, flipAz: Boolean): Triple<List<Placement>, List<NearItem>, List<EdgeItem>> {
+              uwb: Map<Int, UwbReading>, ble: Map<Int, BleSighting>, myLoc: Location?, flipAz: Boolean,
+              sonar: Map<Int, Pair<Double, Long>> = emptyMap()): Triple<List<Placement>, List<NearItem>, List<EdgeItem>> {
         val out = ArrayList<Placement>(); val near = ArrayList<NearItem>(); val edges = ArrayList<EdgeItem>()
         val claimed = HashSet<Int>()
         val now = System.currentTimeMillis()
@@ -136,12 +138,24 @@ class FusionEngine {
                 if (t != null) { claimed += t.id; put(e, head(t), rd, PlaceMethod.UWB_VISION); continue }
                 near += NearItem(e, rd, "UWB"); continue
             }
-            // ③ ⑤ 綁定到人物框
-            val tid = gaitBind[e.ref] ?: singleBind[e.ref]
+            // ③ GE-Sonar 聲波距離：畫面中距離吻合的「唯一」人／車框（黏著已確認的框）
+            val sr = sonar[e.ref]
+            if (sr != null && now - sr.second < 4000) {
+                val rd = sr.first
+                var t: PersonTrack? = null
+                val sb = sonarBind[e.ref]
+                if (sb != null && now - sb.second < 2500) tracks[sb.first]?.let { t0 -> if (t0.id !in claimed && (t0.depth <= 0 || abs(t0.depth - rd) < max(1.2, 0.5 * rd))) t = t0 }
+                if (t == null) t = tracks.values.filter { it.id !in claimed && it.cls == c && it.hits >= 2 && it.depth > 0 && abs(it.depth - rd) < max(0.8, 0.35 * rd) }.singleOrNull()
+                val tt = t
+                if (tt != null) { claimed += tt.id; sonarBind[e.ref] = tt.id to now; put(e, head(tt), rd, PlaceMethod.SONAR); continue }
+                near += NearItem(e, rd, "聲波 ${"%.1f".format(rd)}m 定位中"); continue
+            }
+            // ④ 步態比對（對方正在走路）
+            val tid = gaitBind[e.ref]
             val tr = tid?.let { tracks[it] }
             if (tr != null && tr.id !in claimed) {
                 claimed += tr.id
-                put(e, head(tr), if (tr.depth > 0) tr.depth else gd, if (gaitBind[e.ref] != null) PlaceMethod.GAIT else PlaceMethod.SINGLE); continue
+                put(e, head(tr), if (tr.depth > 0) tr.depth else gd, PlaceMethod.GAIT); continue
             }
             val b1 = e.bleEid?.let { ble[it] }
             val sigma = max(5.0, hypot((myLoc?.accuracy ?: 20f).toDouble(), e.acc))
@@ -151,12 +165,15 @@ class FusionEngine {
             val br = Math.toRadians(Geo.bearing(loc.latitude, loc.longitude, lat, lon))
             val dd = min(gd, 80.0)
             val hgt = (when { e.kind == "merchant" -> 2.5; e.kind == "building" -> 8.0; e.movable -> 0.3; else -> 0.8 }) * dd / max(gd, 1.0)
-            val estD = b1?.dist ?: gd
-            val tooClose = e.movable && (gd < max(8.0, 0.9 * sigma) || (b1 != null && b1.dist < 10))
+            // v1.5：藍牙偵測得到（一定就在附近，室內 GPS 可能偏差上百公尺）或 GPS 方向誤差 > 20° → 不用 GPS 顯示
+            val coneDeg = Math.toDegrees(atan2(sigma, max(gd, 1.0)))
+            if (e.movable && (b1 != null || gd < 15 || coneDeg > 20)) { near += NearItem(e, b1?.dist ?: gd, if (b1 != null) "藍牙（方向未知）" else "GPS 誤差大"); continue }
+            val estD = gd
+            val tooClose = false
             val gp = screenWorld(sin(br) * dd, cos(br) * dd, hgt, e, gd) ?: continue
-            // ④ 影像鎖定
+            // ⑤ 影像鎖定（GPS 誤差錐 ≤ 20° 內的唯一人／車框）
             if (e.movable) {
-                val cone = min(60.0, Math.toDegrees(atan2(sigma, max(gd, 1.0))) + 4)
+                val cone = coneDeg + 3
                 val gate = (f * tan(Math.toRadians(cone))).toFloat()
                 var t: PersonTrack? = null
                 val lb = lockBind[e.id]
@@ -164,9 +181,9 @@ class FusionEngine {
                     val t0 = tracks[lb.first]
                     if (t0 != null && t0.id !in claimed && abs(t0.rect.centerX() - gp.x) < gate * 1.5f + t0.rect.width() / 2) t = t0
                 }
-                if (t == null) t = findBox(if (tooClose) null else gp, c, estD, gate, tooClose || gd < 25)
+                if (t == null) t = findBox(gp, c, estD, gate, true)
                 if (t != null) { claimed += t.id; lockBind[e.id] = t.id to now; put(e, head(t), if (t.depth > 0) t.depth else estD, PlaceMethod.VISION); continue }
-                if (tooClose) { near += NearItem(e, estD, if (b1 != null) "藍牙" else "GPS"); continue }
+                if (coneDeg > 10 || tooClose) { near += NearItem(e, estD, "GPS 誤差大"); continue }
             }
             put(e, gp, gd, PlaceMethod.GPS)
         }

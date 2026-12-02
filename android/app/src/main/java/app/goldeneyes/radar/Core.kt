@@ -12,7 +12,7 @@ import kotlin.math.*
 
 object Config {
     const val DEFAULT_SERVER = "https://103-17-9-230.sslip.io/goldeneyes/"
-    const val VERSION = "1.4.1"
+    const val VERSION = "1.5.0"
     private lateinit var ctx: Context
     fun init(c: Context) { ctx = c.applicationContext }
     private val sp get() = ctx.getSharedPreferences("ge", Context.MODE_PRIVATE)
@@ -28,6 +28,10 @@ object Config {
     var showBoxes: Boolean
         get() = sp.getBoolean("boxes", false)
         set(v) { sp.edit().putBoolean("boxes", v).apply() }
+    /** 背景執行：螢幕關閉、使用其他 App 時仍讓附近的人辨識你（預設允許） */
+    var bgAllowed: Boolean
+        get() = sp.getBoolean("bg", true)
+        set(v) { sp.edit().putBoolean("bg", v).apply() }
     var showNearby: Boolean
         get() = sp.getBoolean("showNearby", false)
         set(v) { sp.edit().putBoolean("showNearby", v).apply() }

@@ -88,6 +88,14 @@ class MotionSvc(ctx: Context) : SensorEventListener {
         }
     }
     override fun onAccuracyChanged(s: Sensor?, a: Int) {}
+    /** 步行速度（m/s）：最近 4 秒步數 × 0.7 m */
+    val walkSpeed: Double get() {
+        val b = buf.toList(); if (b.size < 20) return 0.0
+        val m = b.average(); var steps = 0; var above = false
+        for (v in b) { val x = v - m; if (!above && x > 0.9) { steps++; above = true } else if (above && x < 0) above = false }
+        val rate = steps / (b.size / 10.0)
+        return if (rate in 0.8..3.5) rate * 0.7 else 0.0
+    }
     val encoded: String? get() = if (buf.size == 40) buf.joinToString(",") { (it * 10).roundToInt().coerceIn(-99, 99).toString() } else null
 }
 

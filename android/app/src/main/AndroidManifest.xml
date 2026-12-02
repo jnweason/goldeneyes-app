@@ -15,6 +15,7 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_LOCATION" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-feature android:name="android.hardware.camera" android:required="false" />
     <uses-feature android:name="android.hardware.uwb" android:required="false" />
@@ -35,6 +36,8 @@
         </activity>
         <activity android:name=".WebPanelActivity" android:exported="false" android:screenOrientation="portrait"
             android:theme="@style/Theme.GoldenEyes.Panel" />
+        <service android:name=".BgService" android:exported="false"
+            android:foregroundServiceType="location|microphone|connectedDevice" />
         <service android:name=".SosService" android:exported="false"
             android:foregroundServiceType="location|connectedDevice" />
     </application>

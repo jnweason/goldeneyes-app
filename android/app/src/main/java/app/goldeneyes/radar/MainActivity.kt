@@ -55,6 +55,15 @@ class MainActivity : AppCompatActivity() {
     private var serverVersion = ""
     private var fastSync = false
     private val push by lazy { PushClient(lifecycleScope) }
+    // GE-Sonar 聲波測距
+    private val sonarEng by lazy { SonarEngine.get(this) }
+    private val sonarLink by lazy { SonarLink(sonarEng) }
+    private val sonarRanges = HashMap<Int, Pair<Double, Long>>()
+    private val noSonarUntil = HashMap<Int, Long>()
+    private val sonarFails = HashMap<Int, Int>()
+    private var lastSonarTry = 0L
+    private var lastMoveSent = 0L
+    private var lastMoveSpeed = -1.0
     private var syncAgain = false
 
     private lateinit var location: LocationSvc
@@ -103,6 +112,7 @@ class MainActivity : AppCompatActivity() {
         if (Build.VERSION.SDK_INT >= 31) l += listOf(Manifest.permission.BLUETOOTH_SCAN, Manifest.permission.BLUETOOTH_ADVERTISE, Manifest.permission.BLUETOOTH_CONNECT)
         if (Build.VERSION.SDK_INT >= 31 && packageManager.hasSystemFeature("android.hardware.uwb")) l += "android.permission.UWB_RANGING"
         if (Build.VERSION.SDK_INT >= 33) l += Manifest.permission.POST_NOTIFICATIONS
+        l += Manifest.permission.RECORD_AUDIO          // 聲波測距
         return l
     }
     private fun has(p: String) = ContextCompat.checkSelfPermission(this, p) == PackageManager.PERMISSION_GRANTED
@@ -110,6 +120,16 @@ class MainActivity : AppCompatActivity() {
     private fun startAll() {
         if (started) return
         started = true
+        BgService.stop(this)
+        if (has(Manifest.permission.RECORD_AUDIO)) sonarEng.start()
+        sonarLink.send = { to, data -> push.relay(to, data) }
+        sonarLink.onRange = { peer, d -> sonarFails[peer] = 0; sonarRanges[peer] = d to System.currentTimeMillis() }
+        sonarLink.onFail = { peer ->
+            val n = (sonarFails[peer] ?: 0) + 1; sonarFails[peer] = n
+            if (n >= 4) { noSonarUntil[peer] = System.currentTimeMillis() + 30_000; sonarFails[peer] = 0 }
+        }
+        push.onRelay = { from, data -> sonarLink.handle(from, data) }
+        push.onRelayFail = { to -> noSonarUntil[to] = System.currentTimeMillis() + 20_000 }
         if (has(Manifest.permission.ACCESS_FINE_LOCATION) || has(Manifest.permission.ACCESS_COARSE_LOCATION)) location.start()
         orient.start(); motion.start()
         if (Build.VERSION.SDK_INT < 31 || has(Manifest.permission.BLUETOOTH_SCAN)) ble.start()
@@ -119,6 +139,7 @@ class MainActivity : AppCompatActivity() {
             // 即時推播連線中：有人移動時立刻同步，定時同步放慢為 3 秒（備援）；沒有推播：附近有人每 1 秒，否則 2 秒
             launch { while (isActive) { doSync(); delay(if (push.connected) 3000 else if (fastSync) 1000 else 2000) } }
             launch { while (isActive) { delay(1000); evaluateGait() } }
+            launch { while (isActive) { sonarStep(); delay(150) } }
             launch { loadMe(); while (isActive) { refreshEid(); delay(240_000) } }
         }
         if (Config.sosActive) SosService.start(this)
@@ -129,7 +150,9 @@ class MainActivity : AppCompatActivity() {
         if (!started) return
         started = false
         loops?.cancel(); push.stop(); location.stop(); orient.stop(); motion.stop(); uwb.stopAll()
-        if (!Config.sosActive) ble.stop()
+        val bg = Config.bgAllowed && Config.token != null
+        // 背景執行：交給前景服務繼續定位、同步、回應聲波測距與藍牙信標
+        if (bg) BgService.start(this) else { if (!Config.sosActive) ble.stop(); sonarEng.stop() }
         try { ProcessCameraProvider.getInstance(this).get().unbindAll() } catch (_: Exception) {}
     }
 
@@ -209,7 +232,7 @@ class MainActivity : AppCompatActivity() {
         val tracks = det?.tracks ?: emptyMap()
         // 人、車、裝置、求救一律即時顯示；店家與大樓由「顯示附近」控制
         val shown = if (Config.showNearby) AppState.entities else AppState.entities.filter { it.kind != "merchant" && it.kind != "building" }
-        val (places, near, edges) = fusion.place(shown, w, h, f, orient.rot, tracks, uwb.readings, ble.sightings, location.location, Config.flipAzimuth)
+        val (places, near, edges) = fusion.place(shown, w, h, f, orient.rot, tracks, uwb.readings, ble.sightings, location.location, Config.flipAzimuth, sonarRanges)
         overlay.debug = Config.showBoxes
         overlay.update(places, if (Config.showBoxes) tracks.values.map { RectF(it.rect) to it.cls } else emptyList())
         renderNear(if (Config.showNearby) near else near.filter { it.entity.kind == "sos" })
@@ -219,6 +242,11 @@ class MainActivity : AppCompatActivity() {
         st += if (l != null) "GPS ±${l.accuracy.roundToInt()}m" else "等待 GPS…"
         st += if (uwb.supported) "UWB ${uwb.activeCount}" else "無 UWB"
         st += "藍牙 ${ble.sightings.size}"
+        if (sonarEng.running) st += "聲波 ${sonarLink.ok}"
+        val nowMs = System.currentTimeMillis()
+        sonarRanges.entries.firstOrNull { nowMs - it.value.second < 4000 && fusion.lastMethod[AppState.entities.firstOrNull { e -> e.ref == it.key }?.id ?: ""] != PlaceMethod.SONAR.label }?.let { en ->
+            AppState.entities.firstOrNull { it.ref == en.key }?.let { e -> st += "${e.name} ${"%.1f".format(en.value.first)}m（把鏡頭對準對方）" }
+        }
         st += "人 ${det?.lastPersons ?: 0} · 車 ${det?.lastVehicles ?: 0}"
         det?.error?.let { st += it }
         if (thermal >= 2) st += "🌡降溫模式"
@@ -230,6 +258,22 @@ class MainActivity : AppCompatActivity() {
         val s = st.joinToString(" · ")
         if (statusLbl.text != s) statusLbl.text = s
         statusLbl.background = round(if (syncError != null) Color.argb(220, 229, 57, 53) else Color.argb(140, 0, 0, 0), 10f)
+    }
+
+    // ───────── 聲波測距排程 ─────────
+    private fun sonarStep() {
+        val now = System.currentTimeMillis()
+        val sp = motion.walkSpeed
+        if (push.connected && now - lastMoveSent > (if (kotlin.math.abs(sp - lastMoveSpeed) > 0.3) 500 else 3000)) { push.sendMove(sp); lastMoveSent = now; lastMoveSpeed = sp }
+        if (!sonarEng.running || !push.connected || sonarLink.busy || now - lastSonarTry < 150) return
+        val loc = location.location
+        val cand = AppState.entities.filter { e ->
+            e.movable && (e.platform == "ios" || e.platform == "android") && (noSonarUntil[e.ref] ?: 0) < now &&
+                ((e.bleEid?.let { ble.sightings.containsKey(it) } ?: false) || (loc?.let { Geo.distance(it.latitude, it.longitude, e.lat, e.lon) < 60 } ?: false)) &&
+                !(uwb.readings[e.ref]?.let { now - it.t < 1500 && it.azimuth != null } ?: false)
+        }.minByOrNull { sonarRanges[it.ref]?.second ?: 0L } ?: return
+        lastSonarTry = now
+        sonarLink.range(cand.ref)
     }
 
     // ───────── 省電與降溫 ─────────
@@ -437,6 +481,7 @@ class MainActivity : AppCompatActivity() {
             peers.put(row(if (r != null) true else if (b != null) null else false, "${e.name}：目前以「${fusion.lastMethod[e.id] ?: "附近列"}」顯示",
                 "平台 ${e.platform} · GPS 距離 ${gd}m · 藍牙 ${b?.let { "%.1fm".format(it.dist) } ?: "未偵測"} · UWB $u"))
         }
+        rows.put(row(sonarEng.running, if (sonarEng.running) "聲波測距：運作中" else "聲波測距：未啟動", sonarEng.error ?: "成功 ${sonarLink.ok} 次 · 失敗 ${sonarLink.fail} 次 · 替別人回應 ${sonarLink.served} 次 · 背景執行 ${if (Config.bgAllowed) "允許" else "不允許"}"))
         rows.put(row(if (push.connected) true else if (push.unavailable) null else false, if (push.connected) "即時推播：已連線（有人移動會立即更新）" else if (push.unavailable) "即時推播：這台伺服器不支援（共享主機），改用每 1–2 秒同步" else "即時推播：連線中…"))
         return JSONObject().put("rows", rows).put("peers", peers).put("net", NetStats.json()).put("app_ver", Config.VERSION)
     }
