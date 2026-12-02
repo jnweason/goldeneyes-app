@@ -3,7 +3,7 @@
  * 演算法與《系統架構設計書 v2.0》第 3、6 章一致。 */
 (() => {
 'use strict';
-const VER = '1.3.0';
+const VER = '1.4.0';
 // 原生 App 嵌入模式：index.html?embed=1#t=權杖&p=面板&d=資料
 const EMBED = new URLSearchParams(location.search).get('embed') === '1';
 const HP = new URLSearchParams(location.hash.slice(1));
