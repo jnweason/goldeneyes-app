@@ -23,6 +23,8 @@ final class RadarViewController: UIViewController, ARSessionDelegate {
     private var link: CADisplayLink?
     private var myEid: UInt32 = 0
     private var syncError: String?
+    private var hasLidar = false
+    private var serverVersion = 
 
     // 介面
     private let overlay = UIView()
@@ -33,12 +35,14 @@ final class RadarViewController: UIViewController, ARSessionDelegate {
     private let noticeLbl = PaddingLabel()
     private let nearBar = UIStackView(), nearScroll = UIScrollView(), nearTitle = UILabel()
     private let edgeLeft = UIStackView(), edgeRight = UIStackView()
-    private let sosBtn = UIButton(type: .custom)
+    private let sosBtn = SOSHoldButton()
     private let boxLayer = CAShapeLayer()
     private var showBoxes = UserDefaults.standard.bool(forKey: "ge.boxes")
 
     override var prefersStatusBarHidden: Bool { false }
     override var preferredStatusBarStyle: UIStatusBarStyle { .lightContent }
+    // 底部的 SOS 按鈕優先於系統手勢（避免按住時被首頁手勢搶走）
+    override var preferredScreenEdgesDeferringSystemGestures: UIRectEdge { .bottom }
 
     override func viewDidLoad() {
         super.viewDidLoad()
@@ -83,6 +87,10 @@ final class RadarViewController: UIViewController, ARSessionDelegate {
         cfg.isCollaborationEnabled = false
         cfg.userFaceTrackingEnabled = false
         cfg.initialWorldMap = nil
+        // LiDAR 機種（iPhone Pro）：取得畫面深度，人物距離可達公分級
+        if ARWorldTrackingConfiguration.supportsFrameSemantics(.smoothedSceneDepth) { cfg.frameSemantics.insert(.smoothedSceneDepth) }
+        else if ARWorldTrackingConfiguration.supportsFrameSemantics(.sceneDepth) { cfg.frameSemantics.insert(.sceneDepth) }
+        hasLidar = !cfg.frameSemantics.isEmpty
         arView.session.run(cfg)
     }
 
@@ -111,7 +119,9 @@ final class RadarViewController: UIViewController, ARSessionDelegate {
                 for m in d["uwb_inbox"] as? [[String: Any]] ?? [] {
                     if let f = (m["from"] as? NSNumber)?.intValue { self.uwb.receive(from: f, kind: m["kind"] as? String ?? "", payload: m["payload"] as? String ?? "") }
                 }
-                self.uwb.maintain(candidates: self.entities) { e in Geo.distance(loc.coordinate.latitude, loc.coordinate.longitude, e.lat, e.lon) }
+                if let v = d["version"] as? String { self.serverVersion = v }
+                let seenBle = Set(self.entities.filter { e in e.bleEid.map { self.ble.sightings[UInt32(truncatingIfNeeded: $0)] != nil } ?? false }.map { $0.ref })
+                self.uwb.maintain(candidates: self.entities, myDistance: { e in Geo.distance(loc.coordinate.latitude, loc.coordinate.longitude, e.lat, e.lon) }, near: seenBle)
                 self.syncError = nil
                 self.updateNotice(d)
                 self.updateVisButton()
@@ -137,18 +147,19 @@ final class RadarViewController: UIViewController, ARSessionDelegate {
         guard let frame = arView.session.currentFrame else { return }
         let size = arView.bounds.size
         detector.process(frame: frame, viewSize: size)
-        let (places, near, edges) = fusion.place(entities: entities, frame: frame, viewSize: size, tracks: detector.tracks,
+        let (places, near, edges) = fusion.place(entities: entities, frame: frame, viewSize: size, fy: detector.fyView, tracks: detector.tracks,
                                                  uwb: uwb.readings, ble: ble.sightings, myLoc: location.location, heading: location.heading)
         renderBubbles(places)
         renderNear(near); renderEdges(edges)
         if showBoxes {
-            let p = UIBezierPath(); detector.tracks.values.forEach { p.append(UIBezierPath(rect: $0.rect)) }; boxLayer.path = p.cgPath
+            let p = UIBezierPath(); detector.tracks.values.forEach { p.append(UIBezierPath(roundedRect: $0.rect, cornerRadius: 6)) }; boxLayer.path = p.cgPath
         } else { boxLayer.path = nil }
         var st: [String] = []
         if let l = location.location { st.append("GPS ±\(Int(l.horizontalAccuracy))m") } else { st.append("等待 GPS…") }
         st.append(UWBManager.supported ? "UWB \(uwb.activeCount)" : "無 UWB")
         st.append("藍牙 \(ble.sightings.count)")
-        st.append("人物 \(detector.tracks.count)")
+        st.append("人 \(detector.lastCount.person) · 車 \(detector.lastCount.vehicle)")
+        if hasLidar { st.append("LiDAR") }
         if let e = syncError { st.append("同步失敗：\(e)") }
         statusLbl.text = st.joined(separator: " · ")
         statusLbl.backgroundColor = syncError != nil ? UIColor.systemRed.withAlphaComponent(0.85) : UIColor.black.withAlphaComponent(0.55)
@@ -156,26 +167,29 @@ final class RadarViewController: UIViewController, ARSessionDelegate {
 
     private func renderBubbles(_ places: [Placement]) {
         var seen = Set<String>()
-        // 防重疊：近者優先，遠者往上推
-        var items = places.sorted { $0.distance < $1.distance }.map { p -> (Placement, CGRect, Int, CGFloat) in
-            let de = BubbleMath.effD(p.distance); let lod = BubbleMath.nextLod(de, lods[p.entity.id]); lods[p.entity.id] = lod
-            let sc = CGFloat(BubbleMath.scale(de))
-            let w: CGFloat = (lod == 1 ? 250 : lod == 2 ? 170 : 46) * sc, h: CGFloat = (lod == 3 ? 46 : 58) * sc
-            return (p, CGRect(x: p.point.x - w / 2, y: p.point.y - h, width: w, height: h), lod, sc)
-        }
-        for i in 0..<items.count { for j in 0..<i where items[i].1.intersects(items[j].1) { items[i].1.origin.y = items[j].1.minY - items[i].1.height - 4 } }
-        let topLimit: CGFloat = view.safeAreaInsets.top + 96
-        for (p, r0, lod, sc) in items {
-            var r = r0; if r.minY < topLimit { r.origin.y = topLimit }
-            r.origin.x = max(6, min(view.bounds.width - r.width - 6, r.origin.x))
-            seen.insert(p.entity.id)
+        // 近者優先；重疊時遠者往上推
+        var items: [(Placement, CGRect, CGFloat, BubbleView)] = []
+        for p in places.sorted(by: { $0.distance < $1.distance }) {
             let b: BubbleView
-            if let existing = self.bubbles[p.entity.id] { b = existing } else {
-                b = BubbleView(); b.onTap = { [weak self] e in self?.openEntity(e) }; self.overlay.addSubview(b); self.bubbles[p.entity.id] = b
+            if let existing = bubbles[p.entity.id] { b = existing } else {
+                b = BubbleView(); b.onTap = { [weak self] e in self?.openEntity(e) }; overlay.addSubview(b); bubbles[p.entity.id] = b
             }
-            b.configure(entity: p.entity, method: p.method, distance: p.distance, lod: lod)
-            b.alpha = CGFloat(BubbleMath.opacity(BubbleMath.effD(p.distance)))
+            b.showDebug = showBoxes
+            let size = b.configure(entity: p.entity, method: p.method, distance: p.distance, lod: 1)
+            // 1 m → 1.2 倍、1 km → 0.85 倍（遠處仍清楚可讀）
+            let sc = CGFloat(max(0.85, min(1.2, 1.2 - 0.12 * log10(max(1, p.distance)))))
+            let w = size.width * sc, h = size.height * sc
+            items.append((p, CGRect(x: p.point.x - w / 2, y: p.point.y - h, width: w, height: h), sc, b))
+        }
+        for i in 0..<items.count { for j in 0..<i where items[i].1.intersects(items[j].1.insetBy(dx: 4, dy: 2)) { items[i].1.origin.y = items[j].1.minY - items[i].1.height - 2 } }
+        let topLimit: CGFloat = view.safeAreaInsets.top + 92
+        for (p, r0, sc, b) in items {
+            var r = r0; if r.minY < topLimit { r.origin.y = topLimit }
+            r.origin.x = max(4, min(view.bounds.width - r.width - 4, r.origin.x))
+            seen.insert(p.entity.id)
+            b.alpha = p.method == .gps ? 0.92 : 1
             b.layer.zPosition = CGFloat(10000 - p.distance)
+            b.transform = .identity
             b.bounds = CGRect(x: 0, y: 0, width: r.width / sc, height: r.height / sc)
             b.center = CGPoint(x: r.midX, y: r.midY)
             b.transform = CGAffineTransform(scaleX: sc, y: sc)
@@ -195,7 +209,7 @@ final class RadarViewController: UIViewController, ARSessionDelegate {
             b.setTitle("\(n.entity.name.prefix(10))  \(n.entity.kind == "building" ? n.source : "約 \(max(1, Int(n.distance.rounded())))m · \(n.source)")", for: .normal)
             b.titleLabel?.font = .systemFont(ofSize: 14, weight: .bold)
             b.setTitleColor(UIColor(white: 0.1, alpha: 1), for: .normal)
-            b.backgroundColor = .white; b.layer.cornerRadius = 20; b.layer.borderWidth = 2; b.layer.borderColor = BubbleView.color(n.entity.kind).cgColor
+            b.backgroundColor = .white; b.layer.cornerRadius = 20; b.layer.borderWidth = 2; b.layer.borderColor = BubbleView.dotColor(n.entity).cgColor
             b.contentEdgeInsets = UIEdgeInsets(top: 8, left: 14, bottom: 8, right: 14)
             let e = n.entity
             b.addAction(UIAction { [weak self] _ in self?.openEntity(e) }, for: .touchUpInside)
@@ -235,7 +249,7 @@ final class RadarViewController: UIViewController, ARSessionDelegate {
             UIAction(title: "建築、樓層與定位碼") { [weak self] _ in self?.openPanel("codes") },
             UIAction(title: "屏蔽區") { [weak self] _ in self?.openPanel("zones") },
             UIAction(title: "連線診斷") { [weak self] _ in self?.openPanel("diag") },
-            UIAction(title: "顯示 / 隱藏人物偵測框") { [weak self] _ in guard let s = self else { return }; s.showBoxes.toggle(); UserDefaults.standard.set(s.showBoxes, forKey: "ge.boxes") },
+            UIAction(title: "偵錯：顯示人車偵測框與定位方式") { [weak self] _ in guard let s = self else { return }; s.showBoxes.toggle(); UserDefaults.standard.set(s.showBoxes, forKey: "ge.boxes"); s.bubbles.values.forEach { $0.removeFromSuperview() }; s.bubbles = [:] },
             UIAction(title: "伺服器設定") { [weak self] _ in self?.askServer() },
         ])
         let top = UIStackView(arrangedSubviews: [visBtn, UIView(), menu]); top.axis = .horizontal; top.spacing = 8
@@ -250,16 +264,12 @@ final class RadarViewController: UIViewController, ARSessionDelegate {
             b.addAction(UIAction { [weak self] _ in self?.openPanel(p) }, for: .touchUpInside)
             nav.addArrangedSubview(b)
         }
-        // SOS：長按 2.5 秒
-        sosBtn.setTitle("SOS", for: .normal); sosBtn.titleLabel?.font = .systemFont(ofSize: 17, weight: .heavy)
-        sosBtn.backgroundColor = UIColor(red: 0.9, green: 0.22, blue: 0.21, alpha: 1); sosBtn.layer.cornerRadius = 32
-        sosBtn.layer.borderColor = UIColor.white.cgColor; sosBtn.layer.borderWidth = 3
-        let lp = UILongPressGestureRecognizer(target: self, action: #selector(sosLong(_:))); lp.minimumPressDuration = 2.5
-        sosBtn.addGestureRecognizer(lp)
-        sosBtn.addAction(UIAction { [weak self] _ in
+        // SOS：觸碰立即出現擴散波紋與倒數，連續按住 3 秒啟動
+        sosBtn.onFire = { [weak self] in self?.openPanel("sos", data: ["start": true]) }
+        sosBtn.onTap = { [weak self] in
             guard let s = self else { return }
-            if s.sos.active { s.openPanel("sos") } else { s.toast("緊急求救：請按住 SOS 約 3 秒") }
-        }, for: .touchUpInside)
+            if s.sos.active { s.openPanel("sos") } else { s.toast("緊急求救：請按住 SOS 連續 3 秒") }
+        }
 
         nearTitle.text = "就在你附近（距離太近，GPS 無法判斷方向）"; nearTitle.font = .systemFont(ofSize: 12, weight: .bold); nearTitle.textColor = .white
         nearBar.axis = .horizontal; nearBar.spacing = 8
@@ -277,7 +287,7 @@ final class RadarViewController: UIViewController, ARSessionDelegate {
             noticeLbl.topAnchor.constraint(equalTo: statusLbl.bottomAnchor, constant: 6), noticeLbl.leadingAnchor.constraint(equalTo: g.leadingAnchor, constant: 10), noticeLbl.trailingAnchor.constraint(equalTo: g.trailingAnchor, constant: -10),
             nav.leadingAnchor.constraint(equalTo: view.leadingAnchor), nav.trailingAnchor.constraint(equalTo: view.trailingAnchor), nav.bottomAnchor.constraint(equalTo: view.bottomAnchor),
             nav.topAnchor.constraint(equalTo: g.bottomAnchor, constant: -56),
-            sosBtn.widthAnchor.constraint(equalToConstant: 64), sosBtn.heightAnchor.constraint(equalToConstant: 64),
+            sosBtn.widthAnchor.constraint(equalToConstant: 70), sosBtn.heightAnchor.constraint(equalToConstant: 70),
             sosBtn.leadingAnchor.constraint(equalTo: g.leadingAnchor, constant: 12), sosBtn.bottomAnchor.constraint(equalTo: nav.topAnchor, constant: -12),
             nearScroll.leadingAnchor.constraint(equalTo: sosBtn.trailingAnchor, constant: 10), nearScroll.trailingAnchor.constraint(equalTo: g.trailingAnchor, constant: -8),
             nearScroll.bottomAnchor.constraint(equalTo: nav.topAnchor, constant: -14), nearScroll.heightAnchor.constraint(equalToConstant: 44),
@@ -312,10 +322,31 @@ final class RadarViewController: UIViewController, ARSessionDelegate {
         if (d["drive_lock"] as? Bool) == true { t = "車速超過 15 km/h：互動已鎖定。" }
         noticeLbl.text = t.isEmpty ? nil : "  \(t)  "; noticeLbl.isHidden = t.isEmpty
     }
-    @objc private func sosLong(_ g: UILongPressGestureRecognizer) {
-        guard g.state == .began else { return }
-        UINotificationFeedbackGenerator().notificationOccurred(.warning)
-        openPanel("sos", data: ["start": true])
+    /// 連線診斷（顯示在網頁面板）
+    private func nativeDiag() -> [String: Any] {
+        func row(_ ok: Bool?, _ t: String, _ s: String = "") -> [String: Any] { ["ok": ok.map { $0 as Any } ?? NSNull(), "t": t, "s": s] }
+        var rows: [[String: Any]] = []
+        let l = location.location
+        rows.append(row(l != nil, l != nil ? "GPS 已定位（±\(Int(l!.horizontalAccuracy))m）" : "尚未取得 GPS", (l?.horizontalAccuracy ?? 99) > 20 ? "室內 GPS 誤差大，10 m 內改用 UWB／藍牙／影像判斷" : ""))
+        rows.append(row(location.heading != nil, location.heading != nil ? "指南針正常" : "沒有方向資料", ""))
+        let tr = arView.session.currentFrame?.camera.trackingState
+        var trs = "初始化中"; if case .normal? = tr { trs = "正常" } else if case .limited? = tr { trs = "受限（請緩慢移動手機）" }
+        rows.append(row(trs == "正常", "AR 空間追蹤：\(trs)", ""))
+        rows.append(row(true, "人車偵測：\(detector.engine)", "每秒 \(String(format: "%.0f", detector.fps)) 次 · 目前畫面 \(detector.lastCount.person) 人、\(detector.lastCount.vehicle) 車" + (detector.error.map { " · \($0)" } ?? "")))
+        rows.append(row(hasLidar ? true : nil, hasLidar ? "LiDAR 測距：已啟用（5 m 內公分級）" : "LiDAR：此機型沒有（改用影像估距）", ""))
+        rows.append(row(UWBManager.supported ? true : nil, UWBManager.supported ? "UWB：支援" + (UWBManager.supportsCamera ? "（含相機輔助 3D 定位）" : "") : "UWB：此機型沒有", uwb.permissionDenied ? "未允許「附近互動」：請到 設定 → 黃金瞳 開啟" : ""))
+        rows.append(row(true, "藍牙信標：偵測到 \(ble.sightings.count) 支黃金瞳裝置", myEid != 0 ? "我的臨時 ID \(myEid)" : "尚未取得臨時 ID"))
+        rows.append(row(syncError == nil ? true : false, syncError == nil ? "伺服器同步正常（後台版本 \(serverVersion.isEmpty ? "未知" : serverVersion)）" : "同步失敗：\(syncError!)", serverVersion.hasPrefix("1.0") ? "後台仍是舊版，請執行一鍵部署更新網站" : ""))
+        var peers: [[String: Any]] = []
+        for e in entities where e.movable {
+            let gd = l.map { Geo.distance($0.coordinate.latitude, $0.coordinate.longitude, e.lat, e.lon) } ?? -1
+            let bleS = e.bleEid.flatMap { ble.sightings[UInt32(truncatingIfNeeded: $0)] }
+            let u = (e.platform == "ios" && e.uwb) ? uwb.describe(e.ref) : (nil, e.platform == "ios" ? "對方手機沒有 UWB" : e.platform == "android" ? "對方是 Android（iPhone↔Android 無 UWB 互通）" : "對方用網頁版")
+            let m = fusion.lastMethod[e.id]?.rawValue ?? "附近列"
+            peers.append(row(u.0 == true ? true : (bleS != nil ? nil : false), "\(e.name)：目前以「\(m)」顯示",
+                             "平台 \(e.platform) · GPS 距離 \(gd < 0 ? "?" : String(Int(gd)))m · 藍牙 \(bleS.map { String(format: "%.1fm", $0.dist) } ?? "未偵測") · UWB \(u.1)"))
+        }
+        return ["rows": rows, "peers": peers]
     }
 
     // MARK: - 面板（嵌入網頁介面）
@@ -332,11 +363,13 @@ final class RadarViewController: UIViewController, ARSessionDelegate {
         var d = data
         d["entities"] = entities.map { $0.raw }
         if !lastSync.isEmpty { d["sync"] = ["place": lastSync["place"] ?? NSNull(), "drive_lock": lastSync["drive_lock"] ?? false] }
+        if p == "diag" { d["native"] = nativeDiag() }
         let vc = WebPanelController(panel: p, data: d, location: location.location, heading: location.heading)
         vc.onSOS = { [weak self] active, details in
             guard let s = self else { return }
             if active { s.sos.start(details: details, eid: s.myEid) } else { s.sos.stop(eid: s.myEid) }
         }
+        vc.onRefresh = { [weak self] in self?.doSync() }
         vc.modalPresentationStyle = .pageSheet
         if let sheet = vc.sheetPresentationController { sheet.detents = [.large()]; sheet.prefersGrabberVisible = true }
         present(vc, animated: true)

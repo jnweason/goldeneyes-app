@@ -1,0 +1,24 @@
+name: Web vendor files
+on:
+  push:
+    paths: [".github/workflows/web-vendor.yml"]
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  pack:
+    runs-on: ubuntu-latest
+    steps:
+      - name: 下載 MediaPipe 網頁版與模型
+        run: |
+          mkdir -p vendor/mediapipe/wasm && cd vendor/mediapipe
+          npm pack @mediapipe/tasks-vision@0.10.14 && tar xzf mediapipe-tasks-vision-0.10.14.tgz
+          cp package/vision_bundle.mjs . && cp package/wasm/* wasm/ && rm -rf package *.tgz
+          curl -fsSL -o efficientdet_lite0.tflite https://storage.googleapis.com/mediapipe-models/object_detector/efficientdet_lite0/int8/1/efficientdet_lite0.tflite
+          cd ../.. && zip -qr web-vendor.zip vendor && ls -la vendor/mediapipe vendor/mediapipe/wasm
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: web-vendor
+          name: 網頁版人車偵測模組（自架用）
+          prerelease: true
+          files: web-vendor.zip

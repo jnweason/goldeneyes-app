@@ -90,6 +90,19 @@ struct Entity {
         self.raw = d
     }
     var movable: Bool { kind == "person" || kind == "vehicle" || kind == "device" }
+    var isFriend: Bool { ((raw["friend"] as? NSNumber)?.intValue ?? 0) == 1 }
+    /// 標籤第二行顯示的訊息
+    var bubbleMessage: String {
+        switch kind {
+        case "merchant":
+            if !text.isEmpty { return text }
+            if let r = (raw["rating"] as? NSNumber)?.doubleValue { return "★\(r)（\((raw["reviews"] as? NSNumber)?.intValue ?? 0)）" }
+            return "店家"
+        case "building": return "\((raw["people"] as? NSNumber)?.intValue ?? 0) 人在內" + (((raw["sos"] as? NSNumber)?.intValue ?? 0) > 0 ? " · ⚠ 求救" : "")
+        case "sos": return text.isEmpty ? "求救中" : text
+        default: return (floorLabel.map { $0 + " · " } ?? "") + text
+        }
+    }
 }
 
 // MARK: - 地理

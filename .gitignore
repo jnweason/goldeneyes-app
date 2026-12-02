@@ -8,3 +8,7 @@ ios/build/
 ios/build.log
 ios/GoldenEyes.xcodeproj/
 .DS_Store
+ios/GoldenEyes/*.tflite
+ios/Pods/
+ios/GoldenEyes.xcworkspace/
+ios/Podfile.lock

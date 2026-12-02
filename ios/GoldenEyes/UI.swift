@@ -3,12 +3,17 @@ import UIKit
 import WebKit
 import CoreLocation
 
-// MARK: - 氣泡
+// MARK: - 浮動標籤（圓點＋名稱＋訊息）
+// 好友：黃色閃爍圓點；非好友、店家：蒂芬妮綠；求救：紅色快閃
 final class BubbleView: UIView {
     var onTap: ((Entity) -> Void)?
     private var entity: Entity?
-    private let card = UIView(), avatar = UILabel(), title = UILabel(), sub = UILabel(), badge = PaddingLabel()
+    private let dot = UIView(), title = UILabel(), msg = UILabel(), dbg = UILabel()
     private var key = ""
+    static let tiffany = UIColor(red: 0.04, green: 0.73, blue: 0.71, alpha: 1)
+    static let friendYellow = UIColor(red: 1.0, green: 0.83, blue: 0.0, alpha: 1)
+    static let sosRed = UIColor(red: 1.0, green: 0.23, blue: 0.19, alpha: 1)
+    var showDebug = false
 
     static func color(_ kind: String) -> UIColor {
         switch kind {
@@ -16,55 +21,158 @@ final class BubbleView: UIView {
         case "merchant": return UIColor(red: 0.88, green: 0.40, blue: 0.31, alpha: 1)
         case "device": return UIColor(red: 0.36, green: 0.49, blue: 0.98, alpha: 1)
         case "building": return UIColor(red: 0.55, green: 0.36, blue: 0.96, alpha: 1)
-        case "sos": return UIColor(red: 0.90, green: 0.22, blue: 0.21, alpha: 1)
+        case "sos": return sosRed
         default: return UIColor(red: 0.79, green: 0.59, blue: 0.11, alpha: 1)
         }
     }
+    static func dotColor(_ e: Entity) -> UIColor { e.kind == "sos" ? sosRed : (e.isFriend ? friendYellow : tiffany) }
+
+    private static func shadow(_ l: UILabel) {
+        l.layer.shadowColor = UIColor.black.cgColor; l.layer.shadowOpacity = 0.95; l.layer.shadowRadius = 2.5
+        l.layer.shadowOffset = CGSize(width: 0, height: 1); l.layer.masksToBounds = false
+    }
     override init(frame: CGRect) {
         super.init(frame: frame)
-        card.backgroundColor = UIColor(white: 1, alpha: 0.96); card.layer.cornerRadius = 16; card.layer.borderWidth = 2
-        card.layer.shadowColor = UIColor.black.cgColor; card.layer.shadowOpacity = 0.35; card.layer.shadowRadius = 8; card.layer.shadowOffset = CGSize(width: 0, height: 4)
-        avatar.textAlignment = .center; avatar.textColor = .white; avatar.font = .systemFont(ofSize: 15, weight: .heavy); avatar.layer.cornerRadius = 17; avatar.clipsToBounds = true
-        title.font = .systemFont(ofSize: 14, weight: .heavy); title.textColor = UIColor(white: 0.1, alpha: 1)
-        sub.font = .systemFont(ofSize: 12); sub.textColor = UIColor(white: 0.35, alpha: 1)
-        badge.font = .systemFont(ofSize: 10, weight: .bold); badge.textColor = .white; badge.layer.cornerRadius = 8; badge.clipsToBounds = true
-        badge.insets = UIEdgeInsets(top: 2, left: 6, bottom: 2, right: 6)
-        addSubview(card); [avatar, title, sub, badge].forEach { card.addSubview($0) }
+        dot.layer.cornerRadius = 5.5; dot.layer.borderWidth = 1.5; dot.layer.borderColor = UIColor(white: 1, alpha: 0.45).cgColor
+        dot.layer.shadowOpacity = 0.9; dot.layer.shadowRadius = 4; dot.layer.shadowOffset = .zero
+        title.font = .systemFont(ofSize: 19, weight: .heavy); title.textColor = .white
+        msg.font = .systemFont(ofSize: 14, weight: .semibold); msg.textColor = .white; msg.textAlignment = .center
+        dbg.font = .monospacedSystemFont(ofSize: 10, weight: .semibold); dbg.textColor = UIColor(red: 0.6, green: 1, blue: 0.7, alpha: 1); dbg.textAlignment = .center
+        [title, msg, dbg].forEach { BubbleView.shadow($0); addSubview($0) }
+        addSubview(dot)
         addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(tap)))
+        isAccessibilityElement = true; accessibilityTraits = .button
     }
     required init?(coder: NSCoder) { fatalError() }
     @objc private func tap() { if let e = entity { onTap?(e) } }
 
-    func configure(entity e: Entity, method: PlaceMethod, distance: Double, lod: Int) {
+    /// 回傳標籤大小
+    @discardableResult
+    func configure(entity e: Entity, method: PlaceMethod, distance: Double, lod: Int) -> CGSize {
         entity = e
-        let k = "\(e.id)|\(e.name)|\(e.text)|\(method.rawValue)|\(Int(distance))|\(lod)"
-        guard k != key else { return }; key = k
-        let c = BubbleView.color(e.kind)
-        card.layer.borderColor = c.cgColor; avatar.backgroundColor = c
-        avatar.text = String(e.name.prefix(1))
-        let floor = (e.floorLabel?.isEmpty == false) ? "\(e.floorLabel!) · " : ""
-        title.text = e.name
-        sub.text = lod == 1 ? "\(floor)\(Int(distance.rounded()))m · \(e.text)" : "\(floor)\(Int(distance.rounded()))m"
-        badge.text = method.rawValue
-        badge.backgroundColor = method.verified ? UIColor(red: 0.11, green: 0.48, blue: 0.23, alpha: 1) : (method == .single ? UIColor.systemOrange : UIColor.gray)
-        card.layer.borderWidth = method.verified ? 3 : 2
-        card.alpha = method == .gps ? 0.88 : 1
-        title.isHidden = lod == 3; sub.isHidden = lod == 3; badge.isHidden = lod == 3
-        setNeedsLayout()
+        let m = e.bubbleMessage
+        let k = "\(e.id)|\(e.name)|\(m)|\(e.isFriend)|\(showDebug ? method.rawValue + String(Int(distance)) : "")"
+        if k != key {
+            key = k
+            let c = BubbleView.dotColor(e)
+            dot.backgroundColor = c; dot.layer.shadowColor = c.cgColor
+            title.text = String(e.name.prefix(16))
+            msg.text = m.isEmpty ? nil : "<\(m.prefix(28))>"
+            dbg.text = showDebug ? "\(method.rawValue) · \(String(format: "%.1f", distance))m" : nil
+            accessibilityLabel = "\(e.name)，\(m)，約 \(Int(distance.rounded())) 公尺"
+            setNeedsLayout()
+        }
+        // 閃爍（離開畫面或回到前景後動畫可能被移除，每次確認）
+        let blink = e.isFriend || e.kind == "sos"
+        if blink && dot.layer.animation(forKey: "blink") == nil {
+            let a = CABasicAnimation(keyPath: "opacity"); a.fromValue = 1; a.toValue = 0.2
+            a.duration = e.kind == "sos" ? 0.3 : 0.55; a.autoreverses = true; a.repeatCount = .infinity
+            a.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut); a.isRemovedOnCompletion = false
+            dot.layer.add(a, forKey: "blink")
+        } else if !blink { dot.layer.removeAnimation(forKey: "blink") }
+        return measure()
+    }
+    private func measure() -> CGSize {
+        let t = title.sizeThatFits(CGSize(width: 400, height: 40)), mm = msg.text == nil ? .zero : msg.sizeThatFits(CGSize(width: 280, height: 30))
+        let d = dbg.text == nil ? .zero : dbg.sizeThatFits(CGSize(width: 280, height: 20))
+        let w = max(t.width + 18, min(mm.width, 280), d.width) + 12
+        return CGSize(width: w, height: t.height + (mm.height > 0 ? mm.height + 1 : 0) + (d.height > 0 ? d.height : 0) + 8)
     }
     override func layoutSubviews() {
         super.layoutSubviews()
-        card.frame = bounds
-        let h = bounds.height
-        avatar.frame = CGRect(x: 6, y: (h - 34) / 2, width: 34, height: 34)
-        if title.isHidden { avatar.frame.origin.x = (bounds.width - 34) / 2; card.layer.cornerRadius = h / 2; return }
-        card.layer.cornerRadius = 16
-        let x: CGFloat = 46, w = bounds.width - x - 8
-        badge.sizeToFit()
-        title.frame = CGRect(x: x, y: 6, width: w - badge.bounds.width - 4, height: 18)
-        badge.frame.origin = CGPoint(x: bounds.width - badge.bounds.width - 8, y: 7)
-        sub.frame = CGRect(x: x, y: 26, width: w, height: h - 30)
-        sub.numberOfLines = 2
+        let t = title.sizeThatFits(CGSize(width: 400, height: 40))
+        let rowW = t.width + 18
+        let x0 = (bounds.width - rowW) / 2
+        dot.frame = CGRect(x: x0, y: 4 + (t.height - 11) / 2, width: 11, height: 11)
+        title.frame = CGRect(x: x0 + 18, y: 4, width: t.width, height: t.height)
+        var y = 4 + t.height + 1
+        if msg.text != nil { let h = msg.sizeThatFits(CGSize(width: 280, height: 30)).height; msg.frame = CGRect(x: 0, y: y, width: bounds.width, height: h); y += h }
+        else { msg.frame = .zero }
+        dbg.frame = dbg.text == nil ? .zero : CGRect(x: 0, y: y, width: bounds.width, height: 14)
+    }
+}
+
+// MARK: - SOS 按鈕：觸碰立即擴散波紋，連續按住 3 秒啟動
+final class SOSHoldButton: UIView {
+    var onFire: (() -> Void)?
+    var onTap: (() -> Void)?
+    var holdSeconds: Double = 3
+    private let label = UILabel()
+    private let ring = CAShapeLayer(), track = CAShapeLayer()
+    private var start: CFTimeInterval = 0
+    private var link: CADisplayLink?
+    private var ripple: Timer?
+    private let light = UIImpactFeedbackGenerator(style: .medium)
+    private let heavy = UINotificationFeedbackGenerator()
+    private var lastTick = 0
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        backgroundColor = UIColor(red: 0.9, green: 0.22, blue: 0.21, alpha: 1)
+        layer.borderColor = UIColor.white.cgColor; layer.borderWidth = 3
+        layer.shadowColor = UIColor.black.cgColor; layer.shadowOpacity = 0.4; layer.shadowRadius = 8; layer.shadowOffset = CGSize(width: 0, height: 4)
+        label.text = "SOS"; label.font = .systemFont(ofSize: 19, weight: .black); label.textColor = .white; label.textAlignment = .center
+        addSubview(label)
+        [track, ring].forEach { l in l.fillColor = UIColor.clear.cgColor; l.lineWidth = 5; l.lineCap = .round; layer.addSublayer(l) }
+        track.strokeColor = UIColor(white: 1, alpha: 0.25).cgColor
+        ring.strokeColor = UIColor.white.cgColor; ring.strokeEnd = 0
+        isMultipleTouchEnabled = false; isExclusiveTouch = true
+        isAccessibilityElement = true; accessibilityLabel = "緊急求救，按住三秒"; accessibilityTraits = .button
+    }
+    required init?(coder: NSCoder) { fatalError() }
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        layer.cornerRadius = bounds.width / 2; label.frame = bounds
+        let p = UIBezierPath(arcCenter: CGPoint(x: bounds.midX, y: bounds.midY), radius: bounds.width / 2 - 6, startAngle: -.pi / 2, endAngle: .pi * 1.5, clockwise: true)
+        ring.path = p.cgPath; track.path = p.cgPath
+    }
+    // 擴大可點範圍（手指容易按到）
+    override func point(inside point: CGPoint, with event: UIEvent?) -> Bool { bounds.insetBy(dx: -14, dy: -14).contains(point) }
+
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
+        start = CACurrentMediaTime(); lastTick = 0
+        light.prepare(); heavy.prepare(); light.impactOccurred()
+        UIView.animate(withDuration: 0.12) { self.transform = CGAffineTransform(scaleX: 1.12, y: 1.12) }
+        spawnRipple()
+        ripple?.invalidate()
+        ripple = Timer.scheduledTimer(withTimeInterval: 0.42, repeats: true) { [weak self] _ in self?.spawnRipple() }
+        link?.invalidate()
+        link = CADisplayLink(target: self, selector: #selector(step)); link?.add(to: .main, forMode: .common)
+    }
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) { finish(fired: false, tapped: CACurrentMediaTime() - start < holdSeconds) }
+    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) { finish(fired: false, tapped: false) }
+
+    @objc private func step() {
+        let p = min(1, (CACurrentMediaTime() - start) / holdSeconds)
+        CATransaction.begin(); CATransaction.setDisableActions(true); ring.strokeEnd = CGFloat(p); CATransaction.commit()
+        let sec = Int(p * holdSeconds)
+        if sec > lastTick, p < 1 { lastTick = sec; light.impactOccurred(intensity: 0.6 + 0.2 * CGFloat(sec)) }
+        label.text = p < 1 ? "\(max(1, Int(ceil(holdSeconds * (1 - p)))))" : "SOS"
+        if p >= 1 { heavy.notificationOccurred(.warning); finish(fired: true, tapped: false); onFire?() }
+    }
+    private func finish(fired: Bool, tapped: Bool) {
+        guard link != nil else { return }
+        link?.invalidate(); link = nil; ripple?.invalidate(); ripple = nil
+        UIView.animate(withDuration: 0.15) { self.transform = .identity }
+        ring.strokeEnd = 0; label.text = "SOS"
+        if !fired && tapped { onTap?() }
+    }
+    private func spawnRipple() {
+        guard let sup = superview else { return }
+        let r = CAShapeLayer()
+        let d = bounds.width
+        r.frame = CGRect(x: center.x - d / 2, y: center.y - d / 2, width: d, height: d)
+        r.path = UIBezierPath(ovalIn: CGRect(x: 0, y: 0, width: d, height: d)).cgPath
+        r.fillColor = UIColor(red: 1, green: 0.3, blue: 0.25, alpha: 0.25).cgColor
+        r.strokeColor = UIColor(red: 1, green: 0.35, blue: 0.3, alpha: 0.9).cgColor; r.lineWidth = 3
+        sup.layer.insertSublayer(r, below: layer)
+        let g = CAAnimationGroup()
+        let s = CABasicAnimation(keyPath: "transform.scale"); s.fromValue = 1; s.toValue = 3.0
+        let o = CABasicAnimation(keyPath: "opacity"); o.fromValue = 0.9; o.toValue = 0
+        g.animations = [s, o]; g.duration = 1.0; g.timingFunction = CAMediaTimingFunction(name: .easeOut)
+        g.isRemovedOnCompletion = false; g.fillMode = .forwards
+        r.add(g, forKey: "rip")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.05) { r.removeFromSuperlayer() }
     }
 }
 
@@ -74,6 +182,7 @@ final class WebPanelController: UIViewController, WKScriptMessageHandler, WKNavi
     private var web: WKWebView!
     var onSOS: ((Bool, [String: Any]) -> Void)?
     var onLogin: ((String) -> Void)?
+    var onRefresh: (() -> Void)?
 
     init(panel: String, data: [String: Any] = [:], location: CLLocation? = nil, heading: Double? = nil) {
         self.panel = panel; self.data = data; self.loc = location; self.heading = heading
@@ -112,6 +221,7 @@ final class WebPanelController: UIViewController, WKScriptMessageHandler, WKNavi
         case "logout": dismiss(animated: false) { (UIApplication.shared.delegate as? AppDelegate)?.logout() }
         case "sos": onSOS?((m["active"] as? Bool) ?? false, [:])
         case "sos_details": if let d = m["details"] as? [String: Any] { SOSService.shared.details = d }
+        case "friend", "refresh": onRefresh?()
         default: break
         }
     }

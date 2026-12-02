@@ -10,16 +10,21 @@ jobs:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
-      - name: 產生 Xcode 專案
+      - name: 下載人車偵測模型（MediaPipe EfficientDet-Lite0）
+        run: curl -fsSL -o ios/GoldenEyes/efficientdet_lite0.tflite https://storage.googleapis.com/mediapipe-models/object_detector/efficientdet_lite0/float16/latest/efficientdet_lite0.tflite
+      - name: 產生 Xcode 專案並安裝 MediaPipe
         working-directory: ios
-        run: brew install xcodegen && xcodegen generate
+        run: |
+          brew install xcodegen
+          xcodegen generate
+          pod install --repo-update
       - name: 編譯（未簽署）
         working-directory: ios
         run: |
           set -o pipefail
-          xcodebuild -project GoldenEyes.xcodeproj -target GoldenEyes -sdk iphoneos -configuration Release \
-            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" SYMROOT=$PWD/build build 2>&1 | tee build.log | grep -E "error:|warning: unre|BUILD" || true
-          test -d build/Release-iphoneos/GoldenEyes.app
+          xcodebuild -workspace GoldenEyes.xcworkspace -scheme GoldenEyes -sdk iphoneos -configuration Release -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" build 2>&1 | tee build.log | grep -E "error:|BUILD" || true
+          test -d build/Build/Products/Release-iphoneos/GoldenEyes.app
       - name: 錯誤標註
         if: failure()
         working-directory: ios
@@ -27,7 +32,8 @@ jobs:
           grep -E "error:" build.log | sed -E 's#^.*/ios/##' | sort -u | head -60 | while IFS= read -r l; do echo "::error::${l//%/%25}"; done
       - name: 打包 IPA
         run: |
-          mkdir -p Payload && cp -R ios/build/Release-iphoneos/GoldenEyes.app Payload/
+          mkdir -p Payload && cp -R ios/build/Build/Products/Release-iphoneos/GoldenEyes.app Payload/
+          ls Payload/GoldenEyes.app | head -50
           zip -qry GoldenEyes-unsigned.ipa Payload
       - uses: actions/upload-artifact@v4
         with: { name: GoldenEyes-ios, path: GoldenEyes-unsigned.ipa }
