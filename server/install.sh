@@ -3,7 +3,7 @@
 # 用法（以 root 登入 VPS 後）：
 #   curl -fsSL https://raw.githubusercontent.com/jnweason/goldeneyes-app/main/server/install.sh | bash
 # 可重複執行：已安裝的部分會保留（資料庫密碼、資料不會被覆蓋）
-set -euo pipefail
+set -Eeuo pipefail
 trap 'echo "✗ 安裝失敗：第 $LINENO 行（$BASH_COMMAND）" >&2' ERR
 export DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a
 # 整個腳本包在 main 函式裡：以 curl | bash 執行時，bash 會先讀完整份腳本，避免安裝過程中的指令讀走後續內容
@@ -124,7 +124,7 @@ say "7/9 下載黃金瞳網站與推播程式"
 cat > /usr/local/bin/ge-update <<'EOF'
 #!/usr/bin/env bash
 # 黃金瞳：從 GitHub 更新網站與推播伺服器（保留 api/config.php 與所有資料）
-set -euo pipefail
+set -Eeuo pipefail
 T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
 curl -fsSL "https://codeload.github.com/jnweason/goldeneyes-app/tar.gz/main" | tar xz -C "$T"
 SRC="$T/goldeneyes-app-main"
@@ -177,7 +177,7 @@ chmod 755 /etc/cron.daily/goldeneyes-backup
 cat > /usr/local/bin/ge-import <<'EOF'
 #!/usr/bin/env bash
 # 匯入從舊主機（phpMyAdmin）匯出的 .sql 檔：ge-import 檔案.sql
-set -euo pipefail
+set -Eeuo pipefail
 [ -f "${1:-}" ] || { echo "用法：ge-import 檔案.sql"; exit 1; }
 /etc/cron.daily/goldeneyes-backup || true
 for t in $(mysql -N goldeneyes -e 'SHOW TABLES'); do mysql goldeneyes -e "SET FOREIGN_KEY_CHECKS=0; DROP TABLE \`$t\`"; done
