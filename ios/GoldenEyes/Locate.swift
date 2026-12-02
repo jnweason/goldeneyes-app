@@ -113,7 +113,7 @@ final class PeerLocator {
     /// 不確定範圍（公尺，標準差）
     var spread: Float {
         let m = mean; var v: Float = 0
-        for p in ps { let dx = p.x - m.x, dz = p.z - m.z; v += p.w * (dx * dx + dz * dz) }
+        for p in ps { let dx = p.x - m.x, dz = p.z - m.y; v += p.w * (dx * dx + dz * dz) }
         return v.squareRoot()
     }
     /// 是否已確定位置：至少 3 次測距、不確定範圍小於 max(0.5 m, 距離的 15%)

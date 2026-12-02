@@ -162,5 +162,8 @@ class BleSvc(ctx: Context) {
     }
     @SuppressLint("MissingPermission")
     fun stop() { try { scanner?.stopScan(scanCb); adv?.stopAdvertising(advCb) } catch (_: Exception) {} }
+    /** 背景時只保留身分廣播（讓別人認得你），停止掃描以省電 */
+    @SuppressLint("MissingPermission")
+    fun stopScan() { try { scanner?.stopScan(scanCb) } catch (_: Exception) {} }
     fun prune() { val now = System.currentTimeMillis(); sightings.entries.removeAll { now - it.value.t > 10000 } }
 }

@@ -146,6 +146,8 @@ class FusionEngine {
                 val sb = sonarBind[e.ref]
                 if (sb != null && now - sb.second < 2500) tracks[sb.first]?.let { t0 -> if (t0.id !in claimed && (t0.depth <= 0 || abs(t0.depth - rd) < max(1.2, 0.5 * rd))) t = t0 }
                 if (t == null) t = tracks.values.filter { it.id !in claimed && it.cls == c && it.hits >= 2 && it.depth > 0 && abs(it.depth - rd) < max(0.8, 0.35 * rd) }.singleOrNull()
+                // 畫面中只有一個同類框、距離 6 m 內：框被畫面切到或姿勢不同時身高推算會偏差，放寬到 0.5–2 倍
+                if (t == null && rd < 6) tracks.values.filter { it.id !in claimed && it.cls == c && it.hits >= 2 }.singleOrNull()?.let { t0 -> if (t0.depth <= 0 || t0.depth in rd * 0.5..rd * 2.0) t = t0 }
                 val tt = t
                 if (tt != null) { claimed += tt.id; sonarBind[e.ref] = tt.id to now; put(e, head(tt), rd, PlaceMethod.SONAR); continue }
                 near += NearItem(e, rd, "聲波 ${"%.1f".format(rd)}m 定位中"); continue

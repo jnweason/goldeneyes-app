@@ -34,6 +34,8 @@ import kotlin.math.roundToInt
 object AppState {
     var ble: BleSvc? = null
     var myEid = 0
+    /** 主畫面是否在前景 */
+    var fg = false
     var entities: List<Entity> = emptyList()
     var lastSync = JSONObject()
 }
@@ -120,6 +122,7 @@ class MainActivity : AppCompatActivity() {
     private fun startAll() {
         if (started) return
         started = true
+        AppState.fg = true
         BgService.stop(this)
         if (has(Manifest.permission.RECORD_AUDIO)) sonarEng.start()
         sonarLink.send = { to, data -> push.relay(to, data) }
@@ -149,10 +152,11 @@ class MainActivity : AppCompatActivity() {
     private fun stopAll() {
         if (!started) return
         started = false
+        AppState.fg = false
         loops?.cancel(); push.stop(); location.stop(); orient.stop(); motion.stop(); uwb.stopAll()
         val bg = Config.bgAllowed && Config.token != null
         // 背景執行：交給前景服務繼續定位、同步、回應聲波測距與藍牙信標
-        if (bg) BgService.start(this) else { if (!Config.sosActive) ble.stop(); sonarEng.stop() }
+        if (bg) { ble.stopScan(); BgService.start(this) } else { if (!Config.sosActive) ble.stop(); sonarEng.stop() }
         try { ProcessCameraProvider.getInstance(this).get().unbindAll() } catch (_: Exception) {}
     }
 

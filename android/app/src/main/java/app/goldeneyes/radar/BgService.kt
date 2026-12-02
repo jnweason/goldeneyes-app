@@ -36,7 +36,6 @@ class BgService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         Config.init(this)
-        if (!Config.bgAllowed || Config.token == null) { stopSelf(); return START_NOT_STICKY }
         val nm = getSystemService(NotificationManager::class.java)
         if (Build.VERSION.SDK_INT >= 26) nm.createNotificationChannel(NotificationChannel("bg", "背景執行", NotificationManager.IMPORTANCE_LOW))
         val open = PendingIntent.getActivity(this, 1, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
@@ -52,7 +51,10 @@ class BgService : Service() {
         for (t in types) {
             try { if (Build.VERSION.SDK_INT >= 29 && t != 0) startForeground(78, n, t) else startForeground(78, n); ok = true; break } catch (_: Throwable) {}
         }
-        if (!ok) { stopSelf(); return START_NOT_STICKY }
+        if (!ok || !Config.bgAllowed || Config.token == null || AppState.fg) {
+            if (ok) try { stopForeground(STOP_FOREGROUND_REMOVE) } catch (_: Throwable) {}
+            stopSelf(); return START_NOT_STICKY
+        }
         if (!running) begin()
         return START_STICKY
     }
@@ -104,6 +106,8 @@ class BgService : Service() {
     override fun onDestroy() {
         running = false
         scope.cancel(); push?.stop(); loc?.stop(); motion?.stop()
+        // 使用者在面板中關閉背景執行（主畫面不在前景）→ 一併停止麥克風與藍牙廣播
+        if (!AppState.fg) { SonarEngine.get(this).stop(); if (!Config.sosActive) AppState.ble?.stop() }
         super.onDestroy()
     }
 }
