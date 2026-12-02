@@ -44,6 +44,7 @@ jobs:
         if: failure()
         run: |
           enc() { python3 -c "import sys;print(sys.stdin.read().replace('%','%25').replace('\r','').replace('\n','%0A'))"; }
+          echo "::error title=errors::$(grep -E '✗|ERROR|Error|error:|failed' install.log | grep -v '^+' | grep -v 'test failed' | tail -15 | enc)"
           echo "::error title=install-steps::$(grep -E '▶|⚠|✓|✗|ERROR|rror|ailed|denied' install.log | grep -v '^+' | tail -40 | enc)"
           echo "::error title=install-tail::$(tail -40 install.log | enc)"
           echo "::error title=services::$( (systemctl is-active nginx php8.3-fpm mariadb ge-push; sudo nginx -t 2>&1; sudo tail -15 /var/log/nginx/error.log; sudo journalctl -u ge-push --no-pager | tail -10; ls -la /var/www/html/goldeneyes | head) 2>&1 | enc)"
