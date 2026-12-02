@@ -24,6 +24,8 @@ final class RadarViewController: UIViewController, ARSessionDelegate {
     private var myEid: UInt32 = 0
     private var syncError: String?
     private var hasLidar = false
+    private var fastSync = false
+    private var lastSyncAt = Date.distantPast
     /// 雷達畫面是否顯示附近的人、車、店家（我的 → 顯示附近；預設隱藏，求救訊號一律顯示）
     private var showNearby = UserDefaults.standard.bool(forKey: "ge.showNearby")
     private var serverVersion = ""
@@ -71,7 +73,11 @@ final class RadarViewController: UIViewController, ARSessionDelegate {
         runAR()
         link = CADisplayLink(target: self, selector: #selector(tick)); link?.preferredFramesPerSecond = 30
         link?.add(to: .main, forMode: .common)
-        syncTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in self?.doSync() }
+        // 附近 100 m 內有人時每 1 秒同步，否則每 2 秒
+        syncTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+            guard let s = self else { return }
+            if s.fastSync || Date().timeIntervalSince(s.lastSyncAt) > 1.9 { s.doSync() }
+        }
         gaitTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in self?.evaluateGait() }
         codeTimer = Timer.scheduledTimer(withTimeInterval: 240, repeats: true) { [weak self] _ in self?.refreshEid() }
         doSync(); refreshEid()
@@ -100,7 +106,7 @@ final class RadarViewController: UIViewController, ARSessionDelegate {
     // MARK: - 同步
     private func doSync() {
         guard !syncing, let loc = location.location, Config.token != nil else { return }
-        syncing = true
+        syncing = true; lastSyncAt = Date()
         var body: [String: Any] = [
             "lat": loc.coordinate.latitude, "lon": loc.coordinate.longitude, "acc": Int(loc.horizontalAccuracy),
             "speed": max(0, loc.speed), "platform": "ios", "uwb": UWBManager.supported ? 1 : 0,
@@ -123,7 +129,8 @@ final class RadarViewController: UIViewController, ARSessionDelegate {
                     if let f = (m["from"] as? NSNumber)?.intValue { self.uwb.receive(from: f, kind: m["kind"] as? String ?? "", payload: m["payload"] as? String ?? "") }
                 }
                 if let v = d["version"] as? String { self.serverVersion = v }
-                PanelWeb.shared.prepare()
+                PanelWeb.shared.prepare(version: self.serverVersion)
+                self.fastSync = self.entities.contains { e in e.movable && (Geo.distance(loc.coordinate.latitude, loc.coordinate.longitude, e.lat, e.lon) < 100 || e.bleEid.map { self.ble.sightings[UInt32(truncatingIfNeeded: $0)] != nil } ?? false) }
                 let seenBle = Set(self.entities.filter { e in e.bleEid.map { self.ble.sightings[UInt32(truncatingIfNeeded: $0)] != nil } ?? false }.map { $0.ref })
                 self.uwb.maintain(candidates: self.entities, myDistance: { e in Geo.distance(loc.coordinate.latitude, loc.coordinate.longitude, e.lat, e.lon) }, near: seenBle)
                 self.syncError = nil
@@ -151,11 +158,13 @@ final class RadarViewController: UIViewController, ARSessionDelegate {
         guard let frame = arView.session.currentFrame else { return }
         let size = arView.bounds.size
         detector.process(frame: frame, viewSize: size)
-        let shown = showNearby ? entities : entities.filter { $0.kind == "sos" }
+        // 人、車、裝置、求救一律即時顯示；店家與大樓由「顯示附近」控制
+        let shown = showNearby ? entities : entities.filter { $0.kind != "merchant" && $0.kind != "building" }
         let (places, near, edges) = fusion.place(entities: shown, frame: frame, viewSize: size, fy: detector.fyView, tracks: detector.tracks,
                                                  uwb: uwb.readings, ble: ble.sightings, myLoc: location.location, heading: location.heading)
         renderBubbles(places)
-        renderNear(near); renderEdges(edges)
+        renderNear(showNearby ? near : near.filter { $0.entity.kind == "sos" })
+        renderEdges(showNearby ? edges : edges.filter { $0.entity.kind == "sos" })
         if showBoxes {
             let p = UIBezierPath(); detector.tracks.values.forEach { p.append(UIBezierPath(roundedRect: $0.rect, cornerRadius: 6)) }; boxLayer.path = p.cgPath
         } else { boxLayer.path = nil }
@@ -165,7 +174,8 @@ final class RadarViewController: UIViewController, ARSessionDelegate {
         st.append("藍牙 \(ble.sightings.count)")
         st.append("人 \(detector.lastCount.person) · 車 \(detector.lastCount.vehicle)")
         if hasLidar { st.append("LiDAR") }
-        if !showNearby { st.append("附近已隱藏（我的 → 顯示附近）") }
+        if let ms = NetStats.shared.avg { st.append("伺服器 \(Int(ms)) ms") }
+        if !showNearby { st.append("附近清單已隱藏") }
         if let e = syncError { st.append("同步失敗：\(e)") }
         statusLbl.text = st.joined(separator: " · ")
         statusLbl.backgroundColor = syncError != nil ? UIColor.systemRed.withAlphaComponent(0.85) : UIColor.black.withAlphaComponent(0.55)
@@ -353,7 +363,7 @@ final class RadarViewController: UIViewController, ARSessionDelegate {
             peers.append(row(u.0 == true ? true : (bleS != nil ? nil : false), "\(e.name)：目前以「\(m)」顯示",
                              "平台 \(e.platform) · GPS 距離 \(gd < 0 ? "?" : String(Int(gd)))m · 藍牙 \(bleS.map { String(format: "%.1fm", $0.dist) } ?? "未偵測") · UWB \(u.1)"))
         }
-        return ["rows": rows, "peers": peers]
+        return ["rows": rows, "peers": peers, "net": NetStats.shared.dict, "app_ver": Config.version]
     }
 
     // MARK: - 面板（嵌入網頁介面）
@@ -374,6 +384,7 @@ final class RadarViewController: UIViewController, ARSessionDelegate {
         if let me = lastSync["me"] { d["me"] = me }
         d["show_nearby"] = showNearby
         let vc = WebPanelController(panel: p, data: d, location: location.location, heading: location.heading)
+        vc.showNearbyState = showNearby
         vc.onSOS = { [weak self] active, details in
             guard let s = self else { return }
             if active { s.sos.start(details: details, eid: s.myEid) } else { s.sos.stop(eid: s.myEid) }

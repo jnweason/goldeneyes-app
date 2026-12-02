@@ -41,10 +41,18 @@ final class FusionEngine {
     /// 對方位置平滑（降低 GPS 跳動；移動中跟得上）
     func smoothed(_ e: Entity) -> (Double, Double) {
         let now = CACurrentMediaTime()
-        guard let s = smooth[e.id], now - s.t < 10 else { smooth[e.id] = (e.lat, e.lon, now); return (e.lat, e.lon) }
-        let d = Geo.distance(s.lat, s.lon, e.lat, e.lon)
-        let a = d > 25 ? 1.0 : 0.25           // 大跳動（真的移動很遠）直接採用
-        let n = (s.lat + (e.lat - s.lat) * a, s.lon + (e.lon - s.lon) * a)
+        // 移動推算：用對方回報的速度與方向，推算兩次更新之間的位置（最多 4 秒）
+        var lat = e.lat, lon = e.lon
+        if e.speed > 0.6, let h = e.heading {
+            let dt = min(4, e.age + Date().timeIntervalSince(e.recvAt))
+            let m = e.speed * dt
+            lat += m * cos(h * .pi / 180) / 111_320
+            lon += m * sin(h * .pi / 180) / (111_320 * max(0.2, cos(lat * .pi / 180)))
+        }
+        guard let s = smooth[e.id], now - s.t < 10 else { smooth[e.id] = (lat, lon, now); return (lat, lon) }
+        let d = Geo.distance(s.lat, s.lon, lat, lon)
+        let a = d > 25 ? 1.0 : (e.speed > 0.6 ? 0.5 : 0.25)    // 大跳動直接採用；移動中跟得更緊
+        let n = (s.lat + (lat - s.lat) * a, s.lon + (lon - s.lon) * a)
         smooth[e.id] = (n.0, n.1, now); return n
     }
 

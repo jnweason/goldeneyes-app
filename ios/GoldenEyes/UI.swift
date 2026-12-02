@@ -192,7 +192,9 @@ final class WebPanelController: UIViewController, WKScriptMessageHandler, WKNavi
     var onLogin: ((String) -> Void)?
     var onRefresh: (() -> Void)?
     var onShowNearby: ((Bool) -> Void)?
+    var showNearbyState = false
     private var shared: Bool { panel != "auth" }
+    private let nearSwitch = UISwitch()
 
     init(panel: String, data: [String: Any] = [:], location: CLLocation? = nil, heading: Double? = nil) {
         self.panel = panel; self.data = data; self.loc = location; self.heading = heading
@@ -208,7 +210,28 @@ final class WebPanelController: UIViewController, WKScriptMessageHandler, WKNavi
             let pw = PanelWeb.shared
             pw.host = self
             web = pw.web
-            web.frame = view.bounds; web.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+            var top: CGFloat = 0
+            if panel == "me" {
+                // 原生開關：不受網站版本影響，一定看得到
+                let bar = UIView(frame: CGRect(x: 0, y: 0, width: view.bounds.width, height: 74))
+                bar.autoresizingMask = [.flexibleWidth]
+                bar.backgroundColor = UIColor(red: 0.98, green: 0.97, blue: 0.94, alpha: 1)
+                let t = UILabel(); t.text = "顯示附近"; t.font = .systemFont(ofSize: 17, weight: .bold); t.textColor = UIColor(white: 0.1, alpha: 1)
+                let s = UILabel(); s.text = "附近清單、側邊提示、店家與大樓（人與車一律顯示）"; s.font = .systemFont(ofSize: 12); s.textColor = UIColor(white: 0.4, alpha: 1); s.numberOfLines = 2
+                nearSwitch.isOn = showNearbyState; nearSwitch.onTintColor = UIColor(red: 0.79, green: 0.59, blue: 0.11, alpha: 1)
+                nearSwitch.addAction(UIAction { [weak self] _ in guard let me = self else { return }; me.onShowNearby?(me.nearSwitch.isOn) }, for: .valueChanged)
+                [t, s, nearSwitch].forEach { $0.translatesAutoresizingMaskIntoConstraints = false; bar.addSubview($0) }
+                let line = UIView(); line.backgroundColor = UIColor(white: 0.85, alpha: 1); line.translatesAutoresizingMaskIntoConstraints = false; bar.addSubview(line)
+                NSLayoutConstraint.activate([
+                    t.leadingAnchor.constraint(equalTo: bar.leadingAnchor, constant: 18), t.topAnchor.constraint(equalTo: bar.topAnchor, constant: 18),
+                    s.leadingAnchor.constraint(equalTo: t.leadingAnchor), s.topAnchor.constraint(equalTo: t.bottomAnchor, constant: 2), s.trailingAnchor.constraint(equalTo: nearSwitch.leadingAnchor, constant: -10),
+                    nearSwitch.trailingAnchor.constraint(equalTo: bar.trailingAnchor, constant: -18), nearSwitch.centerYAnchor.constraint(equalTo: bar.centerYAnchor, constant: 4),
+                    line.leadingAnchor.constraint(equalTo: bar.leadingAnchor), line.trailingAnchor.constraint(equalTo: bar.trailingAnchor), line.bottomAnchor.constraint(equalTo: bar.bottomAnchor), line.heightAnchor.constraint(equalToConstant: 1),
+                ])
+                view.addSubview(bar); top = 74
+            }
+            web.frame = CGRect(x: 0, y: top, width: view.bounds.width, height: view.bounds.height - top)
+            web.autoresizingMask = [.flexibleWidth, .flexibleHeight]
             view.addSubview(web)
             pw.open(panel: panel, data: data, loc: loc)
             return
@@ -251,7 +274,7 @@ final class WebPanelController: UIViewController, WKScriptMessageHandler, WKNavi
         case "sos": onSOS?((m["active"] as? Bool) ?? false, [:])
         case "sos_details": if let d = m["details"] as? [String: Any] { SOSService.shared.details = d }
         case "friend", "refresh": onRefresh?()
-        case "show_nearby": onShowNearby?((m["on"] as? Bool) ?? false)
+        case "show_nearby": let on = (m["on"] as? Bool) ?? false; nearSwitch.setOn(on, animated: true); onShowNearby?(on)
         default: break
         }
     }
@@ -293,13 +316,18 @@ final class PanelWeb: NSObject, WKScriptMessageHandler, WKNavigationDelegate, WK
         web.scrollView.contentInsetAdjustmentBehavior = .never
     }
     /// 啟動或登入後呼叫：在背景先把網頁載好
-    func prepare() {
+    private var version = ""
+    /// version：伺服器回報的網站版本；網站更新後自動重新載入最新網頁
+    func prepare(version v: String? = nil) {
         guard let t = Config.token else { return }
-        let key = Config.server + "|" + t
+        if let v, !v.isEmpty { version = v }
+        let key = Config.server + "|" + t + "|" + version
         if key == loadedKey && (ready || loading) { return }
         loadedKey = key; ready = false; loading = true
-        if let url = URL(string: Config.server + "index.html?embed=1&native=ios#p=none&t=" + t) {
-            web.load(URLRequest(url: url, cachePolicy: .useProtocolCachePolicy, timeoutInterval: 20))
+        let bust = version.isEmpty ? String(Int(Date().timeIntervalSince1970)) : version
+        if let url = URL(string: Config.server + "index.html?embed=1&native=ios&v=" + bust + "#p=none&t=" + t) {
+            // 主網頁不使用手機暫存（避免載到舊版），程式與圖檔仍走快取
+            web.load(URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 20))
         }
     }
     func reset() { loadedKey = ""; ready = false; loading = false; pending = nil; web.loadHTMLString("", baseURL: nil) }

@@ -12,7 +12,7 @@ import kotlin.math.*
 
 object Config {
     const val DEFAULT_SERVER = "https://website-22e28b34.rqo.esx.mybluehost.me/goldeneyes/"
-    const val VERSION = "1.2.0"
+    const val VERSION = "1.2.2"
     private lateinit var ctx: Context
     fun init(c: Context) { ctx = c.applicationContext }
     private val sp get() = ctx.getSharedPreferences("ge", Context.MODE_PRIVATE)
@@ -39,6 +39,22 @@ object Config {
         set(v) { sp.edit().putString("sosDetails", v).apply() }
 }
 
+/** 伺服器回應時間統計（最近 20 次同步） */
+object NetStats {
+    private val total = ArrayDeque<Double>(); private val srv = ArrayDeque<Double>()
+    @Synchronized fun add(ms: Double, s: Double?) {
+        total.addLast(ms); if (total.size > 20) total.removeFirst()
+        if (s != null) { srv.addLast(s); if (srv.size > 20) srv.removeFirst() }
+    }
+    val avg: Double? @Synchronized get() = if (total.isEmpty()) null else total.average()
+    @Synchronized fun json(): JSONObject {
+        val o = JSONObject(); if (total.isEmpty()) return o
+        o.put("avg", total.average()).put("min", total.min()).put("max", total.max()).put("count", total.size)
+        if (srv.isNotEmpty()) o.put("srv", srv.average())
+        return o
+    }
+}
+
 class ApiException(msg: String, val unauthorized: Boolean = false) : Exception(msg)
 
 object Api {
@@ -48,10 +64,12 @@ object Api {
             conn.requestMethod = "POST"; conn.connectTimeout = 10000; conn.readTimeout = 12000; conn.doOutput = true
             conn.setRequestProperty("Content-Type", "application/json")
             Config.token?.let { conn.setRequestProperty("X-Token", it) }
+            val t0 = System.nanoTime()
             conn.outputStream.use { it.write(body.toString().toByteArray()) }
             val code = conn.responseCode
             val text = (if (code in 200..299) conn.inputStream else conn.errorStream)?.bufferedReader()?.use { it.readText() } ?: ""
             val obj = try { JSONObject(text) } catch (e: Exception) { throw ApiException("伺服器回應異常（$code）") }
+            if (action == "sync") NetStats.add((System.nanoTime() - t0) / 1e6, if (obj.has("srv_ms")) obj.optDouble("srv_ms") else null)
             if (obj.optBoolean("ok")) return@withContext obj.opt("data")
             throw ApiException(obj.optString("error", "發生錯誤"), code == 401)
         } finally { conn.disconnect() }
@@ -63,6 +81,10 @@ data class Entity(
     val lat: Double, val lon: Double, val acc: Double, val uwb: Boolean, val platform: String,
     val bleEid: Int?, val motion: DoubleArray?, val motionT: Double?, val floorLabel: String?, val raw: JSONObject,
 ) {
+    val recvAt = System.currentTimeMillis()
+    val speed get() = raw.optDouble("speed", 0.0)
+    val heading: Double? get() = if (raw.has("heading") && !raw.isNull("heading")) raw.optDouble("heading") else null
+    val age get() = raw.optDouble("age", 0.0)
     val movable get() = kind == "person" || kind == "vehicle" || kind == "device"
     val isFriend get() = raw.optInt("friend", 0) == 1
     /** 標籤第二行的訊息 */

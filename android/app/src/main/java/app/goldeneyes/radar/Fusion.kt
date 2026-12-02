@@ -28,10 +28,18 @@ class FusionEngine {
 
     private fun smoothed(e: Entity): Pair<Double, Double> {
         val now = System.currentTimeMillis()
+        // 移動推算：用對方回報的速度與方向推算兩次更新之間的位置（最多 4 秒）
+        var lat = e.lat; var lon = e.lon
+        val hd = e.heading
+        if (e.speed > 0.6 && hd != null) {
+            val m = e.speed * min(4.0, e.age + (now - e.recvAt) / 1000.0)
+            lat += m * cos(Math.toRadians(hd)) / 111320
+            lon += m * sin(Math.toRadians(hd)) / (111320 * max(0.2, cos(Math.toRadians(lat))))
+        }
         val s = smooth[e.id]
-        if (s == null || now - s.third > 10000) { smooth[e.id] = Triple(e.lat, e.lon, now); return e.lat to e.lon }
-        val a = if (Geo.distance(s.first, s.second, e.lat, e.lon) > 25) 1.0 else 0.25
-        val n = Triple(s.first + (e.lat - s.first) * a, s.second + (e.lon - s.second) * a, now)
+        if (s == null || now - s.third > 10000) { smooth[e.id] = Triple(lat, lon, now); return lat to lon }
+        val a = if (Geo.distance(s.first, s.second, lat, lon) > 25) 1.0 else if (e.speed > 0.6) 0.5 else 0.25
+        val n = Triple(s.first + (lat - s.first) * a, s.second + (lon - s.second) * a, now)
         smooth[e.id] = n; return n.first to n.second
     }
 

@@ -15,7 +15,26 @@ enum Config {
         get { UserDefaults.standard.string(forKey: "ge.token") }
         set { UserDefaults.standard.set(newValue, forKey: "ge.token") }
     }
-    static let version = "1.1.0"
+    static let version = "1.2.2"
+}
+
+// MARK: - 伺服器回應時間統計（最近 20 次同步）
+final class NetStats {
+    static let shared = NetStats()
+    private(set) var total: [Double] = [], srv: [Double] = []
+    func add(_ ms: Double, _ s: Double?) {
+        total.append(ms); if total.count > 20 { total.removeFirst() }
+        if let s { srv.append(s); if srv.count > 20 { srv.removeFirst() } }
+    }
+    var avg: Double? { total.isEmpty ? nil : total.reduce(0, +) / Double(total.count) }
+    var srvAvg: Double? { srv.isEmpty ? nil : srv.reduce(0, +) / Double(srv.count) }
+    var last: Double? { total.last }
+    var dict: [String: Any] {
+        guard let a = avg else { return [:] }
+        var d: [String: Any] = ["avg": a, "min": total.min() ?? a, "max": total.max() ?? a, "count": total.count]
+        if let s = srvAvg { d["srv"] = s }
+        return d
+    }
 }
 
 // MARK: - API
@@ -46,9 +65,11 @@ final class API {
         if let t = Config.token { req.setValue(t, forHTTPHeaderField: "X-Token") }
         req.httpBody = try JSONSerialization.data(withJSONObject: body)
         let data: Data, resp: URLResponse
+        let t0 = Date()
         do { (data, resp) = try await session.data(for: req) } catch { throw APIError.network(error.localizedDescription) }
         let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
         guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { throw APIError.network("伺服器回應異常（\(code)）") }
+        if action == "sync" { NetStats.shared.add(Date().timeIntervalSince(t0) * 1000, (obj["srv_ms"] as? NSNumber)?.doubleValue) }
         if (obj["ok"] as? Bool) == true { return obj["data"] ?? NSNull() }
         if code == 401 { throw APIError.unauthorized }
         throw APIError.server(obj["error"] as? String ?? "發生錯誤")
@@ -72,6 +93,10 @@ struct Entity {
     let motionT: Double?      // 伺服器時間（毫秒）
     let floorLabel: String?
     let raw: [String: Any]
+    let recvAt = Date()
+    var speed: Double { (raw["speed"] as? NSNumber)?.doubleValue ?? 0 }
+    var heading: Double? { (raw["heading"] as? NSNumber)?.doubleValue }
+    var age: Double { (raw["age"] as? NSNumber)?.doubleValue ?? 0 }
 
     init?(_ d: [String: Any]) {
         guard let id = d["id"] as? String, let kind = d["kind"] as? String,

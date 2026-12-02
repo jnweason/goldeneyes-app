@@ -15,6 +15,7 @@ import java.net.URLEncoder
 class WebPanelActivity : AppCompatActivity() {
     private lateinit var web: WebView
     private var panel = "me"
+    private var nearSwitch: androidx.appcompat.widget.SwitchCompat? = null
 
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -52,12 +53,27 @@ class WebPanelActivity : AppCompatActivity() {
                 (msg.obj as WebView.WebViewTransport).webView = tmp; msg.sendToTarget(); return true
             }
         }
-        setContentView(web)
+        if (panel == "me") {
+            // 原生「顯示附近」開關：不受網站版本影響
+            val dp = resources.displayMetrics.density
+            val root = android.widget.LinearLayout(this).apply { orientation = android.widget.LinearLayout.VERTICAL; setBackgroundColor(0xFFFAF7F0.toInt()) }
+            val bar = android.widget.LinearLayout(this).apply { orientation = android.widget.LinearLayout.HORIZONTAL; gravity = android.view.Gravity.CENTER_VERTICAL; setPadding((18 * dp).toInt(), (14 * dp).toInt(), (18 * dp).toInt(), (12 * dp).toInt()) }
+            val txt = android.widget.LinearLayout(this).apply { orientation = android.widget.LinearLayout.VERTICAL }
+            txt.addView(android.widget.TextView(this).apply { text = "顯示附近"; textSize = 17f; setTypeface(null, android.graphics.Typeface.BOLD); setTextColor(0xFF1A1A1A.toInt()) })
+            txt.addView(android.widget.TextView(this).apply { text = "附近清單、側邊提示、店家與大樓（人與車一律顯示）"; textSize = 12f; setTextColor(0xFF666666.toInt()) })
+            bar.addView(txt, android.widget.LinearLayout.LayoutParams(0, android.view.ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            nearSwitch = androidx.appcompat.widget.SwitchCompat(this).apply { isChecked = Config.showNearby; setOnCheckedChangeListener { _, on -> Config.showNearby = on } }
+            bar.addView(nearSwitch)
+            root.addView(bar)
+            root.addView(android.view.View(this).apply { setBackgroundColor(0xFFDDDDDD.toInt()) }, android.widget.LinearLayout.LayoutParams(-1, (1 * dp).toInt()))
+            root.addView(web, android.widget.LinearLayout.LayoutParams(-1, 0, 1f))
+            setContentView(root)
+        } else setContentView(web)
         var frag = "p=$panel"
         Config.token?.let { if (panel != "auth") frag += "&t=$it" }
         intent.getStringExtra("pos")?.let { frag += "&pos=$it" }
         intent.getStringExtra("data")?.let { frag += "&d=" + URLEncoder.encode(it, "UTF-8").replace("+", "%20") }
-        web.loadUrl(Config.server + "index.html?embed=1&native=android#" + frag)
+        web.loadUrl(Config.server + "index.html?embed=1&native=android&v=" + Config.VERSION + "#" + frag)
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() { if (panel == "auth") finishAffinity() else finish() }
         })
@@ -75,7 +91,7 @@ class WebPanelActivity : AppCompatActivity() {
                     "login" -> { m.optString("token").takeIf { it.isNotEmpty() }?.let { Config.token = it }; finish() }
                     "logout" -> { Config.token = null; Config.sosActive = false; SosService.stop(this@WebPanelActivity); finish() }
                     "sos" -> if (m.optBoolean("active")) SosService.start(this@WebPanelActivity) else SosService.stop(this@WebPanelActivity)
-                    "show_nearby" -> Config.showNearby = m.optBoolean("on")
+                    "show_nearby" -> { Config.showNearby = m.optBoolean("on"); nearSwitch?.isChecked = Config.showNearby }
                     "sos_details" -> m.optJSONObject("details")?.let { Config.sosDetails = it.toString() }
                 }
             }

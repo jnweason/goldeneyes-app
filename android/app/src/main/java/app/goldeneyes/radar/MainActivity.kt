@@ -53,6 +53,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var edgeRight: LinearLayout
     private lateinit var sosBtn: SosHoldButton
     private var serverVersion = ""
+    private var fastSync = false
 
     private lateinit var location: LocationSvc
     private lateinit var orient: OrientationSvc
@@ -113,7 +114,8 @@ class MainActivity : AppCompatActivity() {
         if (has(Manifest.permission.CAMERA)) startCamera()
         loops = lifecycleScope.launch {
             launch { while (isActive) { tick(); delay(33) } }
-            launch { while (isActive) { doSync(); delay(2000) } }
+            // 附近 100 m 內有人時每 1 秒同步，否則每 2 秒
+            launch { while (isActive) { doSync(); delay(if (fastSync) 1000 else 2000) } }
             launch { while (isActive) { delay(1000); evaluateGait() } }
             launch { loadMe(); while (isActive) { refreshEid(); delay(240_000) } }
         }
@@ -174,6 +176,7 @@ class MainActivity : AppCompatActivity() {
             visible = d.optInt("visible", 0) == 1
             (d.optJSONArray("uwb_inbox") ?: JSONArray()).objects().forEach { uwb.receive(it.optInt("from"), it.optString("kind"), it.optString("payload")) }
             serverVersion = d.optString("version", serverVersion)
+            fastSync = AppState.entities.any { e -> e.movable && (Geo.distance(loc.latitude, loc.longitude, e.lat, e.lon) < 100 || (e.bleEid?.let { ble.sightings.containsKey(it) } ?: false)) }
             val seen = AppState.entities.filter { e -> e.bleEid?.let { ble.sightings.containsKey(it) } ?: false }.map { it.ref }.toSet()
             uwb.maintain(AppState.entities, seen) { Geo.distance(loc.latitude, loc.longitude, it.lat, it.lon) }
             syncError = null
@@ -195,11 +198,13 @@ class MainActivity : AppCompatActivity() {
         det?.viewW = w; det?.viewH = h; det?.ensureFocal()
         val f = det?.fView?.takeIf { it > 0 } ?: (w / 2.0 / Math.tan(Math.toRadians(32.5)))
         val tracks = det?.tracks ?: emptyMap()
-        val shown = if (Config.showNearby) AppState.entities else AppState.entities.filter { it.kind == "sos" }
+        // 人、車、裝置、求救一律即時顯示；店家與大樓由「顯示附近」控制
+        val shown = if (Config.showNearby) AppState.entities else AppState.entities.filter { it.kind != "merchant" && it.kind != "building" }
         val (places, near, edges) = fusion.place(shown, w, h, f, orient.rot, tracks, uwb.readings, ble.sightings, location.location, Config.flipAzimuth)
         overlay.debug = Config.showBoxes
         overlay.update(places, if (Config.showBoxes) tracks.values.map { RectF(it.rect) to it.cls } else emptyList())
-        renderNear(near); renderEdges(edges)
+        renderNear(if (Config.showNearby) near else near.filter { it.entity.kind == "sos" })
+        renderEdges(if (Config.showNearby) edges else edges.filter { it.entity.kind == "sos" })
         val st = ArrayList<String>()
         val l = location.location
         st += if (l != null) "GPS ±${l.accuracy.roundToInt()}m" else "等待 GPS…"
@@ -208,7 +213,8 @@ class MainActivity : AppCompatActivity() {
         st += "人 ${det?.lastPersons ?: 0} · 車 ${det?.lastVehicles ?: 0}"
         det?.error?.let { st += it }
         uwb.lastError?.let { st += it }
-        if (!Config.showNearby) st += "附近已隱藏（我的 → 顯示附近）"
+        NetStats.avg?.let { st += "伺服器 ${it.roundToInt()} ms" }
+        if (!Config.showNearby) st += "附近清單已隱藏"
         syncError?.let { st += "同步失敗：$it" }
         val s = st.joinToString(" · ")
         if (statusLbl.text != s) statusLbl.text = s
@@ -396,6 +402,6 @@ class MainActivity : AppCompatActivity() {
             peers.put(row(if (r != null) true else if (b != null) null else false, "${e.name}：目前以「${fusion.lastMethod[e.id] ?: "附近列"}」顯示",
                 "平台 ${e.platform} · GPS 距離 ${gd}m · 藍牙 ${b?.let { "%.1fm".format(it.dist) } ?: "未偵測"} · UWB $u"))
         }
-        return JSONObject().put("rows", rows).put("peers", peers)
+        return JSONObject().put("rows", rows).put("peers", peers).put("net", NetStats.json()).put("app_ver", Config.VERSION)
     }
 }
