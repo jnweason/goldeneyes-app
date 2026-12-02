@@ -1,10 +1,22 @@
-// 黃金瞳 iOS：裝置端人車偵測（影像不離開手機）＋ 追蹤 ＋ LiDAR 測距 ＋ 步態歷史
-// 引擎：① MediaPipe EfficientDet-Lite0（人、汽車、機車、公車、卡車、腳踏車）② Apple Vision 人體偵測（備援）
+// 黃金瞳 iOS：人車偵測 ＋ GE-Track 即時追蹤（v1.4）
+//
+// 為什麼標籤會慢、會跳：偵測一次要 0.1 秒以上，舊版只在偵測完成時更新框，手機一轉動、對方一走動標籤就落後；
+// 多人交錯時只用重疊面積配對，框的編號會互換，名稱就跳到別人身上。
+//
+// GE-Track 的做法：
+//  ① 世界座標錨定：偵測到的框換算成 AR 世界中的 3D 點，之後每一幀用「當下」的相機重新投影
+//     → 手機轉動、走動時標籤立即跟上，不必等下一次偵測（自我運動補償）
+//  ② 運動預測：每個目標用 α-β 濾波估計移動速度，兩次偵測之間依速度推算位置
+//  ③ 多目標配對：預測位置重疊度 ＋ 中心距離 ＋ 衣著顏色特徵（外觀直方圖），最小成本配對，交錯時不換人
+//  ④ 偵測頻率自動調整：附近沒有黃金瞳用戶、畫面靜止或手機發燙時降低頻率省電
+//
+// 偵測引擎：MediaPipe EfficientDet-Lite0（人、汽車、機車、公車、卡車、腳踏車；優先用 GPU），失敗時用 Apple Vision（人體）
 import Foundation
 import Vision
 import ARKit
 import UIKit
 import CoreImage
+import simd
 #if canImport(MediaPipeTasksVision)
 import MediaPipeTasksVision
 #endif
@@ -12,12 +24,19 @@ import MediaPipeTasksVision
 struct PersonTrack {
     let id: Int
     var cls: String                  // person / vehicle
-    var rect: CGRect                 // 螢幕座標（points）
-    var lastSeen: Double             // 秒（CACurrentMediaTime）
-    var hist: [(t: Double, y: Double)] = []   // (本機時間毫秒, 框中心 y ÷ 框高)
-    var depth: Double = 0            // 估計距離（公尺）：有 LiDAR 用 LiDAR，否則針孔模型
+    var rect: CGRect                 // 目前畫面上的框（每幀依相機與速度預測更新）
+    var lastSeen: Double             // 最後一次被偵測到（CACurrentMediaTime）
+    var hist: [(t: Double, y: Double)] = []   // 步態：(本機毫秒, 框中心 y ÷ 框高)
+    var depth: Double = 0            // 估計距離（公尺）
     var lidar: Bool = false
     var hits: Int = 0
+    // GE-Track 狀態
+    var pos: simd_float3 = .zero     // 框中心在 AR 世界中的位置
+    var vel: simd_float3 = .zero     // 世界座標速度（m/s）
+    var detT: Double = 0             // 最後一次偵測的時間
+    var size: CGSize = .zero         // 框大小（points）
+    var feat: [Float] = []           // 外觀特徵（顏色直方圖）
+    var miss = 0
 }
 
 final class PersonDetector {
@@ -26,13 +45,17 @@ final class PersonDetector {
     private var lastRun = 0.0
     private var nextId = 1
     private(set) var tracks: [Int: PersonTrack] = [:]
+    /// 兩次偵測的間隔（秒）：由雷達畫面依情況調整
     var interval = 0.1
     private(set) var engine = "Apple Vision（人體）"
     private(set) var error: String?
     private(set) var lastCount = (person: 0, vehicle: 0)
     private(set) var fps = 0.0
     private(set) var fyView = 0.0
-    private let ci = CIContext(options: [.useSoftwareRenderer: false])
+    private(set) var latencyMs = 0.0
+    private let ci = CIContext(options: [.useSoftwareRenderer: false, .cacheIntermediates: false])
+    private var pool: CVPixelBufferPool?
+    private var poolSize = CGSize.zero
     #if canImport(MediaPipeTasksVision)
     private var mp: ObjectDetector?
     #endif
@@ -40,90 +63,145 @@ final class PersonDetector {
     init() {
         #if canImport(MediaPipeTasksVision)
         if let path = Bundle.main.path(forResource: "efficientdet_lite0", ofType: "tflite") {
-            do {
+            func make(_ gpu: Bool) throws -> ObjectDetector {
                 let o = ObjectDetectorOptions()
                 o.baseOptions.modelAssetPath = path
+                if gpu { o.baseOptions.delegate = .GPU }
                 o.runningMode = .image
                 o.maxResults = 15
-                o.scoreThreshold = 0.32
+                o.scoreThreshold = 0.35
                 o.categoryAllowlist = ["person", "car", "truck", "bus", "motorcycle", "bicycle"]
-                mp = try ObjectDetector(options: o)
-                engine = "MediaPipe（人、汽車、機車、公車、卡車、腳踏車）"
-            } catch { self.error = "MediaPipe 無法啟動：\(error.localizedDescription)，改用 Apple Vision" }
-        } else { self.error = "找不到偵測模型檔，改用 Apple Vision（僅人體）" }
+                return try ObjectDetector(options: o)
+            }
+            if let d = try? make(true) { mp = d; engine = "MediaPipe GPU（人、汽車、機車、公車、卡車、腳踏車）" }
+            else if let d = try? make(false) { mp = d; engine = "MediaPipe CPU（人、汽車、機車、公車、卡車、腳踏車）" }
+            else { error = "MediaPipe 無法啟動，改用 Apple Vision" }
+        } else { error = "找不到偵測模型檔，改用 Apple Vision（僅人體）" }
         #endif
     }
 
-    /// 每幀呼叫；內部自動節流，在背景執行
+    // MARK: 縮小並轉正影像（GPU 處理），模型輸入只需 320 px，送 384 px 已足夠
+    private func makeInput(_ buffer: CVPixelBuffer) -> CVPixelBuffer? {
+        let up = CIImage(cvPixelBuffer: buffer).oriented(.right)
+        let s = 384 / max(up.extent.width, up.extent.height)
+        var img = up.transformed(by: CGAffineTransform(scaleX: s, y: s))
+        img = img.transformed(by: CGAffineTransform(translationX: -img.extent.minX, y: -img.extent.minY))
+        let size = CGSize(width: floor(img.extent.width), height: floor(img.extent.height))
+        if pool == nil || size != poolSize {
+            let attrs: [String: Any] = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+                                        kCVPixelBufferWidthKey as String: Int(size.width), kCVPixelBufferHeightKey as String: Int(size.height),
+                                        kCVPixelBufferIOSurfacePropertiesKey as String: [String: Any]()]
+            var p: CVPixelBufferPool?
+            CVPixelBufferPoolCreate(nil, [kCVPixelBufferPoolMinimumBufferCountKey as String: 3] as CFDictionary, attrs as CFDictionary, &p)
+            pool = p; poolSize = size
+        }
+        guard let pool else { return nil }
+        var out: CVPixelBuffer?
+        CVPixelBufferPoolCreatePixelBuffer(nil, pool, &out)
+        guard let out else { return nil }
+        ci.render(img, to: out)
+        return out
+    }
+
+    /// 外觀特徵：框內上半身（衣著）區域的 4×4×4 顏色直方圖
+    private static func feature(_ buf: CVPixelBuffer, _ r: CGRect) -> [Float] {
+        CVPixelBufferLockBaseAddress(buf, .readOnly); defer { CVPixelBufferUnlockBaseAddress(buf, .readOnly) }
+        guard let base = CVPixelBufferGetBaseAddress(buf) else { return [] }
+        let W = CVPixelBufferGetWidth(buf), H = CVPixelBufferGetHeight(buf), rb = CVPixelBufferGetBytesPerRow(buf)
+        var h = [Float](repeating: 0, count: 64); var n: Float = 0
+        let x0 = r.minX + r.width * 0.2, x1 = r.maxX - r.width * 0.2
+        let y0 = r.minY + r.height * 0.15, y1 = r.minY + r.height * 0.7
+        for i in 0..<12 { for j in 0..<16 {
+            let x = Int(x0 + (x1 - x0) * CGFloat(i) / 11), y = Int(y0 + (y1 - y0) * CGFloat(j) / 15)
+            guard x >= 0, x < W, y >= 0, y < H else { continue }
+            let p = base.advanced(by: y * rb + x * 4).assumingMemoryBound(to: UInt8.self)
+            let b = Int(p[0]) >> 6, g = Int(p[1]) >> 6, rr = Int(p[2]) >> 6
+            h[rr * 16 + g * 4 + b] += 1; n += 1
+        } }
+        return n > 0 ? h.map { $0 / n } : []
+    }
+    /// 兩個直方圖的差異（0＝相同，1＝完全不同）
+    private static func featDist(_ a: [Float], _ b: [Float]) -> Float {
+        guard a.count == 64, b.count == 64 else { return 0.5 }
+        var bc: Float = 0; for i in 0..<64 { bc += (a[i] * b[i]).squareRoot() }
+        return max(0, min(1, 1 - bc))
+    }
+
+    /// 每幀呼叫：需要時在背景執行偵測
     func process(frame: ARFrame, viewSize: CGSize) {
         let now = CACurrentMediaTime()
         guard !busy, now - lastRun >= interval, viewSize.width > 0 else { return }
         busy = true
         let dt = now - lastRun; lastRun = now
-        if dt < 2 { fps = 0.8 * fps + 0.2 / dt }
+        if dt < 3 { fps = 0.8 * fps + 0.2 / dt }
         let buffer = frame.capturedImage
         let depthMap = frame.smoothedSceneDepth?.depthMap ?? frame.sceneDepth?.depthMap
         let display = frame.displayTransform(for: .portrait, viewportSize: viewSize)
-        let intr = frame.camera.intrinsics
-        let imgW = Double(frame.camera.imageResolution.width)
+        let cam = frame.camera
+        let camT = cam.transform
+        let intr = cam.intrinsics
+        let imgW = Double(cam.imageResolution.width), imgH = Double(cam.imageResolution.height)
         queue.async { [weak self] in
             guard let self else { return }
-            // 直立影像正規化座標（原點左上）的框
-            var boxes: [(r: CGRect, cls: String)] = []
+            let t0 = CACurrentMediaTime()
+            guard let input = self.makeInput(buffer) else { DispatchQueue.main.async { self.busy = false }; return }
+            let W = CGFloat(CVPixelBufferGetWidth(input)), H = CGFloat(CVPixelBufferGetHeight(input))
+            var boxes: [(r: CGRect, cls: String)] = []     // 直立影像像素座標
             var usedMP = false
             #if canImport(MediaPipeTasksVision)
-            if let det = self.mp {
-                let up = CIImage(cvPixelBuffer: buffer).oriented(.right)
-                let s = 640 / max(up.extent.width, up.extent.height)
-                let img = up.transformed(by: CGAffineTransform(scaleX: s, y: s))
-                if let cg = self.ci.createCGImage(img, from: img.extent) {
-                    let W = CGFloat(cg.width), H = CGFloat(cg.height)
-                    if let mpi = try? MPImage(uiImage: UIImage(cgImage: cg)), let res = try? det.detect(image: mpi) {
-                        usedMP = true
-                        for d in res.detections {
-                            guard let c = d.categories.first, let name = c.categoryName else { continue }
-                            let b = d.boundingBox
-                            boxes.append((CGRect(x: b.minX / W, y: b.minY / H, width: b.width / W, height: b.height / H), name == "person" ? "person" : "vehicle"))
-                        }
-                    }
+            if let det = self.mp, let mpi = try? MPImage(pixelBuffer: input), let res = try? det.detect(image: mpi) {
+                usedMP = true
+                for d in res.detections {
+                    guard let c = d.categories.first, let name = c.categoryName else { continue }
+                    boxes.append((d.boundingBox, name == "person" ? "person" : "vehicle"))
                 }
             }
             #endif
             if !usedMP {
                 let req = VNDetectHumanRectanglesRequest()
                 req.upperBodyOnly = false
-                let handler = VNImageRequestHandler(cvPixelBuffer: buffer, orientation: .right, options: [:])
-                try? handler.perform([req])
+                try? VNImageRequestHandler(cvPixelBuffer: input, orientation: .up, options: [:]).perform([req])
                 for o in (req.results ?? []) where o.confidence > 0.5 {
-                    let b = o.boundingBox   // 原點左下
-                    boxes.append((CGRect(x: b.minX, y: 1 - b.maxY, width: b.width, height: b.height), "person"))
+                    let b = o.boundingBox
+                    boxes.append((CGRect(x: b.minX * W, y: (1 - b.maxY) * H, width: b.width * W, height: b.height * H), "person"))
                 }
             }
-            // 直立正規化 (px, py) → 原始橫向影像正規化 (py, 1-px) → 螢幕
+            // 直立正規化 (px, py) → 原始橫向影像正規化 (py, 1-px)
             func toRaw(_ px: CGFloat, _ py: CGFloat) -> CGPoint { CGPoint(x: py, y: 1 - px) }
             func toView(_ raw: CGPoint) -> CGPoint { let n = raw.applying(display); return CGPoint(x: n.x * viewSize.width, y: n.y * viewSize.height) }
-            var out: [(CGRect, String, Double?)] = []
-            for (b, cls) in boxes {
+            var out: [Det] = []
+            for (pb, cls) in boxes where pb.height > 8 {
+                let b = CGRect(x: pb.minX / W, y: pb.minY / H, width: pb.width / W, height: pb.height / H)
                 let a = toView(toRaw(b.minX, b.minY)), c = toView(toRaw(b.maxX, b.maxY))
                 let r = CGRect(x: min(a.x, c.x), y: min(a.y, c.y), width: abs(c.x - a.x), height: abs(c.y - a.y))
-                // LiDAR：取框中央區域的深度中位數
                 var lid: Double? = nil
                 if let dm = depthMap {
                     lid = PersonDetector.sampleDepth(dm, rawCenter: toRaw(b.midX, b.minY + b.height * (cls == "person" ? 0.35 : 0.5)),
                                                      rawSize: CGSize(width: b.height * 0.25, height: b.width * 0.3))
                 }
-                out.append((r, cls, lid))
+                // 框中心的視線方向（相機座標 → 世界座標）
+                let rc = toRaw(b.midX, b.midY)
+                let px = Float(Double(rc.x) * imgW), py = Float(Double(rc.y) * imgH)
+                let ray = simd_normalize(simd_float3((px - intr[2][0]) / intr[0][0], -(py - intr[2][1]) / intr[1][1], -1))
+                let w4 = camT * simd_float4(ray, 0)
+                out.append(Det(rect: r, cls: cls, lidar: lid, dir: simd_normalize(simd_float3(w4.x, w4.y, w4.z)),
+                               feat: PersonDetector.feature(input, pb)))
             }
             let p0 = CGPoint(x: 0, y: 0.5).applying(display), p1 = CGPoint(x: 1, y: 0.5).applying(display)
             let viewPerImg = hypot(Double(p1.x - p0.x) * Double(viewSize.width), Double(p1.y - p0.y) * Double(viewSize.height))
             let fyView = Double(intr[0][0]) / imgW * viewPerImg
+            let camPos = simd_float3(camT.columns.3.x, camT.columns.3.y, camT.columns.3.z)
+            let lat = (CACurrentMediaTime() - t0) * 1000
             DispatchQueue.main.async {
                 self.fyView = fyView
-                self.update(out, fy: fyView, now: now)
+                self.latencyMs = 0.8 * self.latencyMs + 0.2 * lat
+                self.update(out, fy: fyView, camPos: camPos, frameCam: cam, viewSize: viewSize, captureT: now)
                 self.busy = false
             }
         }
     }
+
+    struct Det { let rect: CGRect; let cls: String; let lidar: Double?; let dir: simd_float3; let feat: [Float] }
 
     static func sampleDepth(_ dm: CVPixelBuffer, rawCenter: CGPoint, rawSize: CGSize) -> Double? {
         CVPixelBufferLockBaseAddress(dm, .readOnly); defer { CVPixelBufferUnlockBaseAddress(dm, .readOnly) }
@@ -138,39 +216,94 @@ final class PersonDetector {
         } }
         guard vals.count >= 5 else { return nil }
         vals.sort(); let m = Double(vals[vals.count / 2])
-        return m < 4.8 ? m : nil      // LiDAR 可靠範圍約 5 公尺
+        return m < 4.8 ? m : nil
     }
 
     private func iou(_ a: CGRect, _ b: CGRect) -> CGFloat {
         let i = a.intersection(b); if i.isNull { return 0 }
         let ia = i.width * i.height; return ia / (a.width * a.height + b.width * b.height - ia)
     }
-    private func update(_ dets: [(CGRect, String, Double?)], fy: Double, now: Double) {
-        var used = Set<Int>()
+
+    /// 目標在某時刻的世界位置（依速度推算，最多 0.6 秒）
+    private func predicted(_ t: PersonTrack, at time: Double) -> simd_float3 { t.pos + t.vel * Float(min(0.6, max(0, time - t.detT))) }
+
+    private func rectAt(_ t: PersonTrack, cam: ARCamera, viewSize: CGSize, time: Double) -> CGRect? {
+        let p = predicted(t, at: time)
+        let inv = cam.transform.inverse * simd_float4(p, 1)
+        if inv.z > -0.1 { return nil }                       // 跑到相機背後
+        let c = cam.projectPoint(p, orientation: .portrait, viewportSize: viewSize)
+        return CGRect(x: c.x - t.size.width / 2, y: c.y - t.size.height / 2, width: t.size.width, height: t.size.height)
+    }
+
+    /// 偵測結果 → 最小成本配對 → 更新追蹤
+    private func update(_ dets: [Det], fy: Double, camPos: simd_float3, frameCam: ARCamera, viewSize: CGSize, captureT: Double) {
         let tms = Date().timeIntervalSince1970 * 1000
-        var np = 0, nv = 0
-        for (r, cls, lid) in dets {
-            if cls == "person" { np += 1 } else { nv += 1 }
-            var best: Int? = nil, bv: CGFloat = 0.2
-            for (id, t) in tracks where !used.contains(id) && t.cls == cls { let v = iou(t.rect, r); if v > bv { bv = v; best = id } }
+        lastCount = (dets.filter { $0.cls == "person" }.count, dets.filter { $0.cls != "person" }.count)
+        var pred: [Int: CGRect] = [:]
+        for (id, t) in tracks { if let r = rectAt(t, cam: frameCam, viewSize: viewSize, time: captureT) { pred[id] = r } }
+        var pairs: [(cost: Float, d: Int, id: Int)] = []
+        for (i, d) in dets.enumerated() {
+            for (id, t) in tracks where t.cls == d.cls {
+                guard let pr = pred[id] else { continue }
+                let ov = iou(pr, d.rect)
+                let diag = max(40, hypot(d.rect.width, d.rect.height))
+                let cd = hypot(pr.midX - d.rect.midX, pr.midY - d.rect.midY) / diag
+                let sz = abs(log(max(1, d.rect.height) / max(1, pr.height)))
+                if ov < 0.05 && cd > 0.9 { continue }
+                let app = PersonDetector.featDist(t.feat, d.feat)
+                let cost = Float(1 - ov) * 0.45 + Float(min(cd, 1.5)) * 0.3 + Float(min(sz, 1)) * 0.15 + app * 0.5
+                if cost < 0.85 { pairs.append((cost, i, id)) }
+            }
+        }
+        pairs.sort { $0.cost < $1.cost }
+        var usedD = Set<Int>(), usedT = Set<Int>()
+        var assign: [Int: Int] = [:]
+        for p in pairs where !usedD.contains(p.d) && !usedT.contains(p.id) { assign[p.d] = p.id; usedD.insert(p.d); usedT.insert(p.id) }
+
+        for (i, d) in dets.enumerated() {
+            let pin = d.rect.height > 4 ? fy * (d.cls == "person" ? 1.65 : 1.5) / Double(d.rect.height) : 3
             let id: Int
-            if let b = best { id = b } else { id = nextId; nextId += 1 }
-            used.insert(id)
-            var t = tracks[id] ?? PersonTrack(id: id, cls: cls, rect: r, lastSeen: now)
-            t.rect = best == nil ? r : CGRect(x: t.rect.minX * 0.4 + r.minX * 0.6, y: t.rect.minY * 0.4 + r.minY * 0.6,
-                                              width: t.rect.width * 0.4 + r.width * 0.6, height: t.rect.height * 0.4 + r.height * 0.6)
-            t.lastSeen = now; t.hits += 1
-            let pin = r.height > 4 ? fy * (cls == "person" ? 1.65 : 1.5) / Double(r.height) : 0
-            let d = lid ?? pin
-            t.lidar = lid != nil
-            t.depth = t.depth == 0 ? d : 0.7 * t.depth + 0.3 * d
-            t.hist.append((tms, Double(r.midY / max(r.height, 1))))
+            if let a = assign[i] { id = a } else { id = nextId; nextId += 1 }
+            var t = tracks[id] ?? PersonTrack(id: id, cls: d.cls, rect: d.rect, lastSeen: captureT)
+            let dist0 = d.lidar ?? pin
+            t.depth = t.hits == 0 ? dist0 : 0.7 * t.depth + 0.3 * dist0
+            t.lidar = d.lidar != nil
+            let meas = camPos + d.dir * Float(max(0.8, t.depth))
+            if t.hits == 0 { t.pos = meas; t.vel = .zero }
+            else {
+                // α-β 濾波：位置與速度
+                let dt = Float(max(0.03, min(1, captureT - t.detT)))
+                let pp = t.pos + t.vel * dt
+                let res = meas - pp
+                t.pos = pp + res * 0.65
+                var v = t.vel + res * (0.25 / dt)
+                v.y = 0                                         // 人車在水平面移動，垂直速度視為雜訊
+                let sp = simd_length(v); if sp > 12 { v *= 12 / sp }
+                t.vel = v
+            }
+            t.detT = captureT; t.lastSeen = captureT; t.hits += 1; t.miss = 0
+            t.size = t.hits == 1 ? d.rect.size : CGSize(width: t.size.width * 0.5 + d.rect.width * 0.5, height: t.size.height * 0.5 + d.rect.height * 0.5)
+            t.rect = d.rect
+            if !d.feat.isEmpty { t.feat = t.feat.count == 64 ? zip(t.feat, d.feat).map { $0 * 0.8 + $1 * 0.2 } : d.feat }
+            t.hist.append((tms, Double(d.rect.midY / max(d.rect.height, 1))))
             if t.hist.count > 160 { t.hist.removeFirst(t.hist.count - 160) }
             tracks[id] = t
         }
-        lastCount = (np, nv)
-        tracks = tracks.filter { now - $0.value.lastSeen < 0.8 }
+        for (id, var t) in tracks where !usedT.contains(id) && t.detT < captureT { t.miss += 1; tracks[id] = t }
+        // 被短暫遮住時以預測位置繼續顯示（穩定目標 1 秒、新目標 0.4 秒）
+        tracks = tracks.filter { captureT - $0.value.lastSeen < ($0.value.hits >= 3 ? 1.0 : 0.4) }
     }
+
+    /// 每幀呼叫：用目前相機與目標速度重新計算每個框（跟隨畫面更新，不必等偵測）
+    func predict(frame: ARFrame, viewSize: CGSize) {
+        let now = CACurrentMediaTime()
+        for (id, var t) in tracks where t.hits > 0 {
+            if let r = rectAt(t, cam: frame.camera, viewSize: viewSize, time: now) { t.rect = r; tracks[id] = t }
+        }
+    }
+
+    /// 是否有目標正在移動（決定偵測頻率）
+    var anyMoving: Bool { tracks.values.contains { simd_length($0.vel) > 0.4 } }
 
     /// 取出某段時間（本機毫秒）重新取樣為 10 Hz × 40 點
     static func resample(_ hist: [(t: Double, y: Double)], endT: Double) -> [Double]? {

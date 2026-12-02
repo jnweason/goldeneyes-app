@@ -138,10 +138,10 @@ class MainActivity : AppCompatActivity() {
         f.addListener({
             val p = f.get()
             val pv = Preview.Builder().build().also { it.setSurfaceProvider(preview.surfaceProvider) }
-            if (detector == null) detector = PersonDetector(this)
+            if (detector == null) detector = PersonDetector(this).also { d -> d.rotProvider = { orient.rot } }
             val det = detector!!
             @Suppress("DEPRECATION")
-            val an = ImageAnalysis.Builder().setTargetResolution(android.util.Size(480, 640))
+            val an = ImageAnalysis.Builder().setTargetResolution(android.util.Size(360, 480))   // 模型只需 320 px，較小影像省電
                 .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
                 .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_RGBA_8888).build()
             an.setAnalyzer(analysisExec) { det.process(it) }
@@ -204,6 +204,8 @@ class MainActivity : AppCompatActivity() {
         val det = detector
         det?.viewW = w; det?.viewH = h; det?.ensureFocal()
         val f = det?.fView?.takeIf { it > 0 } ?: (w / 2.0 / Math.tan(Math.toRadians(32.5)))
+        det?.predict(orient.rot)          // 每幀依手機朝向與目標速度更新框：標籤即時跟隨
+        powerTune(det)
         val tracks = det?.tracks ?: emptyMap()
         // 人、車、裝置、求救一律即時顯示；店家與大樓由「顯示附近」控制
         val shown = if (Config.showNearby) AppState.entities else AppState.entities.filter { it.kind != "merchant" && it.kind != "building" }
@@ -219,6 +221,7 @@ class MainActivity : AppCompatActivity() {
         st += "藍牙 ${ble.sightings.size}"
         st += "人 ${det?.lastPersons ?: 0} · 車 ${det?.lastVehicles ?: 0}"
         det?.error?.let { st += it }
+        if (thermal >= 2) st += "🌡降溫模式"
         uwb.lastError?.let { st += it }
         NetStats.avg?.let { st += "伺服器 ${it.roundToInt()} ms" }
         if (push.connected) st += "⚡即時"
@@ -227,6 +230,29 @@ class MainActivity : AppCompatActivity() {
         val s = st.joinToString(" · ")
         if (statusLbl.text != s) statusLbl.text = s
         statusLbl.background = round(if (syncError != null) Color.argb(220, 229, 57, 53) else Color.argb(140, 0, 0, 0), 10f)
+    }
+
+    // ───────── 省電與降溫 ─────────
+    private var lastTune = 0L
+    private var lastRot: FloatArray? = null
+    private val thermal: Int get() = if (Build.VERSION.SDK_INT >= 29) (getSystemService(POWER_SERVICE) as android.os.PowerManager).currentThermalStatus else 0
+    private fun powerTune(det: PersonDetector?) {
+        val now = System.currentTimeMillis()
+        if (det == null || now - lastTune < 500) return
+        lastTune = now
+        val r = orient.rot
+        var camMoving = false
+        val p = lastRot
+        if (r != null && p != null) { var dsum = 0f; for (i in 0 until 9) dsum += kotlin.math.abs(r[i] - p[i]); camMoving = dsum > 0.12f }
+        lastRot = r?.copyOf()
+        val loc = location.location
+        val nearest = AppState.entities.filter { it.movable }.minOfOrNull { e ->
+            uwb.readings[e.ref]?.distance ?: e.bleEid?.let { ble.sightings[it]?.dist } ?: loc?.let { Geo.distance(it.latitude, it.longitude, e.lat, e.lon) } ?: 999.0
+        } ?: 9999.0
+        var iv = if (nearest > 400 && !Config.showBoxes) 1000L else if (det.anyMoving || camMoving) 100L else 200L
+        val th = thermal
+        if (th >= 3) iv *= 5 else if (th >= 2) iv = (iv * 5) / 2
+        det.intervalMs = iv
     }
 
     private var nearKey = ""
@@ -391,7 +417,8 @@ class MainActivity : AppCompatActivity() {
         rows.put(row(l != null, if (l != null) "GPS 已定位（±${l.accuracy.roundToInt()}m）" else "尚未取得 GPS", if ((l?.accuracy ?: 99f) > 20) "室內 GPS 誤差大，10 m 內改用 UWB／藍牙／影像判斷" else ""))
         rows.put(row(orient.heading != null, if (orient.heading != null) "方向感測正常" else "沒有方向資料"))
         val det = detector
-        rows.put(row(if (det?.error == null) true else false, "人車偵測：" + (det?.engine ?: "未啟動"), "每秒 ${"%.0f".format(det?.fps ?: 0.0)} 次 · 目前畫面 ${det?.lastPersons ?: 0} 人、${det?.lastVehicles ?: 0} 車" + (det?.error?.let { " · $it" } ?: "")))
+        rows.put(row(if (det?.error == null) true else false, "人車偵測：" + (det?.engine ?: "未啟動"), "每秒 ${"%.0f".format(det?.fps ?: 0.0)} 次（依情況自動調整）· 每次 ${(det?.latencyMs ?: 0.0).roundToInt()} ms · 目前畫面 ${det?.lastPersons ?: 0} 人、${det?.lastVehicles ?: 0} 車 · 追蹤中 ${det?.tracks?.size ?: 0} 個" + (det?.error?.let { " · $it" } ?: "")))
+        rows.put(row(if (thermal < 2) true else null, "手機溫度：" + listOf("正常", "微溫", "偏熱（已降低偵測頻率）", "過熱（已大幅降低偵測頻率）", "過熱", "過熱", "過熱")[thermal.coerceIn(0, 6)]))
         rows.put(row(if (uwb.supported) true else null, if (uwb.supported) "UWB：支援（可與其他 UWB Android 精準測距測向）" else "UWB：此機型沒有", uwb.lastError ?: ""))
         rows.put(row(true, "藍牙信標：偵測到 ${ble.sightings.size} 支黃金瞳裝置", if (AppState.myEid != 0) "我的臨時 ID ${AppState.myEid}" else "尚未取得臨時 ID"))
         rows.put(row(syncError == null, if (syncError == null) "伺服器同步正常（後台版本 ${serverVersion.ifEmpty { "未知" }}）" else "同步失敗：$syncError", if (serverVersion.startsWith("1.0")) "後台仍是舊版，請執行一鍵部署更新網站" else ""))

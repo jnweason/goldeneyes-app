@@ -44,7 +44,21 @@ class BubbleOverlay(ctx: Context) : View(ctx) {
         setLayerType(LAYER_TYPE_SOFTWARE, null)   // 文字陰影
     }
 
-    fun update(p: List<Placement>, b: List<Pair<RectF, String>>) { places = p; boxes = b; invalidate() }
+    private val smooth = HashMap<String, PointF>()
+    /** 輕微平滑標籤位置（消除抖動），大幅移動時直接跳過去 */
+    fun update(p: List<Placement>, b: List<Pair<RectF, String>>) {
+        val keep = HashSet<String>()
+        places = p.map { pl ->
+            keep += pl.entity.id
+            val prev = smooth[pl.entity.id]
+            val n = if (prev == null || hypot(pl.point.x - prev.x, pl.point.y - prev.y) > 90 * dp) PointF(pl.point.x, pl.point.y)
+                    else PointF(prev.x + (pl.point.x - prev.x) * 0.6f, prev.y + (pl.point.y - prev.y) * 0.6f)
+            smooth[pl.entity.id] = n
+            pl.copy(point = n)
+        }
+        smooth.keys.retainAll(keep)
+        boxes = b; invalidate()
+    }
 
     private fun ellipsize(s: String, p: Paint, maxW: Float): String {
         if (p.measureText(s) <= maxW) return s

@@ -108,8 +108,66 @@ final class RadarViewController: UIViewController, ARSessionDelegate {
         // LiDAR 機種（iPhone Pro）：取得畫面深度，人物距離可達公分級
         if ARWorldTrackingConfiguration.supportsFrameSemantics(.smoothedSceneDepth) { cfg.frameSemantics.insert(.smoothedSceneDepth) }
         else if ARWorldTrackingConfiguration.supportsFrameSemantics(.sceneDepth) { cfg.frameSemantics.insert(.sceneDepth) }
-        hasLidar = !cfg.frameSemantics.isEmpty
+        lidarCapable = ARWorldTrackingConfiguration.supportsFrameSemantics(.sceneDepth)
+        cfg.frameSemantics = []           // LiDAR 只在附近有人（8 m 內）時開啟，省電
+        // 30 fps 影像格式：畫面已足夠流暢，相機與影像處理耗電約減半
+        let fmts = ARWorldTrackingConfiguration.supportedVideoFormats
+        if let f = fmts.filter({ $0.framesPerSecond == 30 }).sorted(by: { $0.imageResolution.width > $1.imageResolution.width }).first(where: { $0.imageResolution.width <= 1920 }) { cfg.videoFormat = f }
+        arConfig = cfg
         arView.session.run(cfg)
+    }
+    private var arConfig: ARWorldTrackingConfiguration?
+    private var lidarCapable = false
+    private var lidarOn = false
+    /// 依附近是否有人切換 LiDAR（不重設 AR 空間）
+    private func setLidar(_ on: Bool) {
+        guard lidarCapable, on != lidarOn, let cfg = arConfig else { return }
+        lidarOn = on
+        if on {
+            if ARWorldTrackingConfiguration.supportsFrameSemantics(.smoothedSceneDepth) { cfg.frameSemantics.insert(.smoothedSceneDepth) }
+            else { cfg.frameSemantics.insert(.sceneDepth) }
+        } else { cfg.frameSemantics = [] }
+        hasLidar = on
+        arView.session.run(cfg)
+    }
+
+    // MARK: - 省電與降溫
+    private var lastPowerCheck = 0.0
+    private var lastCamT: simd_float4x4?
+    private var camMoving = false
+    private var thermal: ProcessInfo.ThermalState { ProcessInfo.processInfo.thermalState }
+    /// 每 0.5 秒依情況調整偵測頻率、LiDAR、畫面更新率
+    private func powerTune(_ frame: ARFrame) {
+        let now = CACurrentMediaTime()
+        let T = frame.camera.transform
+        if let p = lastCamT {
+            // 相機在 0.5 秒內轉動超過約 4 度或移動超過 15 cm 視為移動中
+            let a = simd_float3(p.columns.2.x, p.columns.2.y, p.columns.2.z), b = simd_float3(T.columns.2.x, T.columns.2.y, T.columns.2.z)
+            let ang = acos(max(-1, min(1, simd_dot(simd_normalize(a), simd_normalize(b)))))
+            let mv = simd_distance(simd_float3(p.columns.3.x, p.columns.3.y, p.columns.3.z), simd_float3(T.columns.3.x, T.columns.3.y, T.columns.3.z))
+            camMoving = ang > 0.07 || mv > 0.15
+        }
+        guard now - lastPowerCheck > 0.5 else { return }
+        lastPowerCheck = now; lastCamT = T
+        let loc = location.location
+        let movable = entities.filter { $0.movable }
+        let dists: [Double] = movable.map { e in
+            if let r = uwb.readings[e.ref], let d = r.distance { return Double(d) }
+            if let id = e.bleEid, let s = ble.sightings[UInt32(truncatingIfNeeded: id)] { return s.dist }
+            return loc.map { Geo.distance($0.coordinate.latitude, $0.coordinate.longitude, e.lat, e.lon) } ?? 999
+        }
+        let nearest = dists.min() ?? 9999
+        // 偵測頻率：附近沒有黃金瞳用戶就幾乎不偵測；有人移動或手機在動時 10 次/秒，靜止時 5 次/秒
+        var iv: Double = nearest > 400 && !showBoxes ? 1.0 : ((detector.anyMoving || camMoving) ? 0.1 : 0.2)
+        switch thermal {
+        case .serious: iv *= 2.5
+        case .critical: iv *= 5
+        default: break
+        }
+        detector.interval = iv
+        setLidar(nearest < (lidarOn ? 10 : 8) && thermal.rawValue < ProcessInfo.ThermalState.serious.rawValue)
+        let fps = thermal.rawValue >= ProcessInfo.ThermalState.serious.rawValue ? 24 : 30
+        if link?.preferredFramesPerSecond != fps { link?.preferredFramesPerSecond = fps; arView.preferredFramesPerSecond = fps }
     }
 
     // MARK: - 同步
@@ -169,7 +227,9 @@ final class RadarViewController: UIViewController, ARSessionDelegate {
     @objc private func tick() {
         guard let frame = arView.session.currentFrame else { return }
         let size = arView.bounds.size
+        powerTune(frame)
         detector.process(frame: frame, viewSize: size)
+        detector.predict(frame: frame, viewSize: size)      // 每幀依相機轉動與目標速度更新框：標籤即時跟隨
         // 人、車、裝置、求救一律即時顯示；店家與大樓由「顯示附近」控制
         let shown = showNearby ? entities : entities.filter { $0.kind != "merchant" && $0.kind != "building" }
         let (places, near, edges) = fusion.place(entities: shown, frame: frame, viewSize: size, fy: detector.fyView, tracks: detector.tracks,
@@ -186,6 +246,7 @@ final class RadarViewController: UIViewController, ARSessionDelegate {
         st.append("藍牙 \(ble.sightings.count)")
         st.append("人 \(detector.lastCount.person) · 車 \(detector.lastCount.vehicle)")
         if hasLidar { st.append("LiDAR") }
+        if thermal.rawValue >= ProcessInfo.ThermalState.serious.rawValue { st.append("🌡降溫模式") }
         if let ms = NetStats.shared.avg { st.append("伺服器 \(Int(ms)) ms") }
         if push.connected { st.append("⚡即時") }
         if !showNearby { st.append("附近清單已隱藏") }
@@ -220,7 +281,10 @@ final class RadarViewController: UIViewController, ARSessionDelegate {
             b.layer.zPosition = CGFloat(10000 - p.distance)
             b.transform = .identity
             b.bounds = CGRect(x: 0, y: 0, width: r.width / sc, height: r.height / sc)
-            b.center = CGPoint(x: r.midX, y: r.midY)
+            // 輕微平滑：消除抖動；大幅移動（換位置）時直接跳過去
+            let target = CGPoint(x: r.midX, y: r.midY), prev = b.isHidden ? target : b.center
+            let jump = hypot(target.x - prev.x, target.y - prev.y)
+            b.center = jump > 90 ? target : CGPoint(x: prev.x + (target.x - prev.x) * 0.6, y: prev.y + (target.y - prev.y) * 0.6)
             b.transform = CGAffineTransform(scaleX: sc, y: sc)
             b.isHidden = false
         }
@@ -362,8 +426,9 @@ final class RadarViewController: UIViewController, ARSessionDelegate {
         let tr = arView.session.currentFrame?.camera.trackingState
         var trs = "初始化中"; if case .normal? = tr { trs = "正常" } else if case .limited? = tr { trs = "受限（請緩慢移動手機）" }
         rows.append(row(trs == "正常", "AR 空間追蹤：\(trs)", ""))
-        rows.append(row(true, "人車偵測：\(detector.engine)", "每秒 \(String(format: "%.0f", detector.fps)) 次 · 目前畫面 \(detector.lastCount.person) 人、\(detector.lastCount.vehicle) 車" + (detector.error.map { " · \($0)" } ?? "")))
-        rows.append(row(hasLidar ? true : nil, hasLidar ? "LiDAR 測距：已啟用（5 m 內公分級）" : "LiDAR：此機型沒有（改用影像估距）", ""))
+        rows.append(row(true, "人車偵測：\(detector.engine)", "每秒 \(String(format: "%.0f", detector.fps)) 次（依情況自動調整）· 每次 \(Int(detector.latencyMs)) ms · 目前畫面 \(detector.lastCount.person) 人、\(detector.lastCount.vehicle) 車 · 追蹤中 \(detector.tracks.count) 個" + (detector.error.map { " · \($0)" } ?? "")))
+        let th = ["正常", "微溫", "偏熱（已降低偵測頻率）", "過熱（已大幅降低偵測頻率）"][min(3, thermal.rawValue)]
+        rows.append(row(thermal.rawValue < 2 ? true : nil, "手機溫度：\(th)", "LiDAR \(lidarOn ? "開啟（附近 8 m 內有人）" : lidarCapable ? "待命（附近沒人時關閉省電）" : "此機型沒有")"))
         rows.append(row(UWBManager.supported ? true : nil, UWBManager.supported ? "UWB：支援" + (UWBManager.supportsCamera ? "（含相機輔助 3D 定位）" : "") : "UWB：此機型沒有", uwb.permissionDenied ? "未允許「附近互動」：請到 設定 → 黃金瞳 開啟" : ""))
         rows.append(row(true, "藍牙信標：偵測到 \(ble.sightings.count) 支黃金瞳裝置", myEid != 0 ? "我的臨時 ID \(myEid)" : "尚未取得臨時 ID"))
         rows.append(row(syncError == nil ? true : false, syncError == nil ? "伺服器同步正常（後台版本 \(serverVersion.isEmpty ? "未知" : serverVersion)）" : "同步失敗：\(syncError!)", serverVersion.hasPrefix("1.0") ? "後台仍是舊版，請執行一鍵部署更新網站" : ""))

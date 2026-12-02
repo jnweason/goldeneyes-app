@@ -1,4 +1,8 @@
-// 黃金瞳 Android：裝置端人物偵測（MediaPipe EfficientDet-Lite0，免費可商用）＋框追蹤＋步態歷史
+// 黃金瞳 Android：人車偵測 ＋ GE-Track 即時追蹤（v1.4，與 iOS 同一套方法）
+//  ① 方向錨定：偵測到的框換算成「世界方向」，之後每一幀用當下的手機朝向重新投影 → 轉動手機時標籤立即跟上
+//  ② 運動預測：α-β 濾波估計目標角速度，兩次偵測之間依速度推算位置
+//  ③ 多目標配對：預測框重疊度＋中心距離＋衣著顏色特徵，最小成本配對，交錯時不換人
+//  ④ 偵測頻率自動調整（附近沒人、靜止、發燙時降低）；優先使用 GPU
 package app.goldeneyes.radar
 
 import android.content.Context
@@ -7,9 +11,11 @@ import android.graphics.Matrix
 import android.graphics.RectF
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
+import android.os.SystemClock
 import androidx.camera.core.ImageProxy
 import com.google.mediapipe.framework.image.BitmapImageBuilder
 import com.google.mediapipe.tasks.core.BaseOptions
+import com.google.mediapipe.tasks.core.Delegate
 import com.google.mediapipe.tasks.vision.core.RunningMode
 import com.google.mediapipe.tasks.vision.objectdetector.ObjectDetector
 import kotlin.math.*
@@ -19,6 +25,13 @@ class PersonTrack(val id: Int, var rect: RectF, val cls: String) {
     var miss = 0
     var hits = 0
     val hist = ArrayDeque<Pair<Double, Double>>()   // (本機毫秒, 框中心 y ÷ 框高)
+    // GE-Track
+    var dir = DoubleArray(3)          // 框中心的世界方向（東、北、上，單位向量）
+    var vel = DoubleArray(3)          // 方向變化速度（每秒）
+    var detT = 0L                     // 最後偵測時間（uptime 毫秒）
+    var lastSeen = 0L
+    var w = 0f; var h = 0f            // 框大小（像素）
+    var feat = FloatArray(0)          // 衣著顏色直方圖
 }
 
 class PersonDetector(ctx: Context) {
@@ -28,64 +41,120 @@ class PersonDetector(ctx: Context) {
     @Volatile var lastPersons = 0; private set
     @Volatile var lastVehicles = 0; private set
     @Volatile var fps = 0.0; private set
-    private var lastT = 0L
+    @Volatile var latencyMs = 0.0; private set
+    /** 兩次偵測的最小間隔（毫秒），由雷達畫面依情況調整 */
+    @Volatile var intervalMs = 100L
+    /** 取得目前手機朝向（裝置→世界旋轉矩陣） */
+    var rotProvider: (() -> FloatArray?)? = null
+    private var lastRun = 0L
     @Volatile var tracks: Map<Int, PersonTrack> = emptyMap(); private set
     private val work = HashMap<Int, PersonTrack>()
     private var nextId = 1
-    /** 畫面上的焦距（像素）：用於 GPS／UWB 投影與人物距離估計 */
     @Volatile var fView = 0.0; private set
-    private var focalMm = 4.3f; private var sensorW = 5.6f; private var sensorH = 4.2f
+    private var focalMm = 4.3f; private var sensorW = 5.6f
     var viewW = 1; var viewH = 1
 
     init {
-        try {
-            val opts = ObjectDetector.ObjectDetectorOptions.builder()
-                .setBaseOptions(BaseOptions.builder().setModelAssetPath("efficientdet_lite0.tflite").build())
-                .setRunningMode(RunningMode.VIDEO).setMaxResults(8).setScoreThreshold(0.38f)
+        fun make(gpu: Boolean): ObjectDetector {
+            val base = BaseOptions.builder().setModelAssetPath("efficientdet_lite0.tflite").apply { if (gpu) setDelegate(Delegate.GPU) }.build()
+            val opts = ObjectDetector.ObjectDetectorOptions.builder().setBaseOptions(base)
+                .setRunningMode(RunningMode.IMAGE).setMaxResults(15).setScoreThreshold(0.35f)
                 .setCategoryAllowlist(listOf("person", "car", "truck", "bus", "motorcycle", "bicycle")).build()
-            det = ObjectDetector.createFromOptions(ctx, opts)
-        } catch (e: Throwable) { error = "人物偵測無法啟動：" + (e.message ?: "") }
+            return ObjectDetector.createFromOptions(ctx, opts)
+        }
+        try { det = make(true); engine = "MediaPipe GPU（人、汽車、機車、公車、卡車、腳踏車）" } catch (e: Throwable) {
+            try { det = make(false); engine = "MediaPipe CPU（人、汽車、機車、公車、卡車、腳踏車）" } catch (e2: Throwable) { error = "人車偵測無法啟動：" + (e2.message ?: "") }
+        }
         try {
             val cm = ctx.getSystemService(Context.CAMERA_SERVICE) as CameraManager
             for (id in cm.cameraIdList) {
                 val c = cm.getCameraCharacteristics(id)
                 if (c.get(CameraCharacteristics.LENS_FACING) != CameraCharacteristics.LENS_FACING_BACK) continue
                 c.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.firstOrNull()?.let { focalMm = it }
-                c.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE)?.let { sensorW = it.width; sensorH = it.height }
+                c.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE)?.let { sensorW = it.width }
                 break
             }
         } catch (_: Throwable) {}
     }
 
-    /** 由相機（直式）影像尺寸推得畫面焦距；PreviewView 預設 FILL_CENTER */
     private fun mapping(imgW: Int, imgH: Int): Triple<Float, Float, Float> {
         val s = max(viewW.toFloat() / imgW, viewH.toFloat() / imgH)
         val ox = (viewW - imgW * s) / 2; val oy = (viewH - imgH * s) / 2
-        // 直式：影像高 ↔ 感光元件長邊（sensorW）
         fView = (focalMm / sensorW * imgH * s).toDouble()
         return Triple(s, ox, oy)
     }
-
-    /** 尚未取得影像時的預設焦距（約 65° 水平視角） */
     fun ensureFocal() { if (fView <= 0 && viewW > 1) fView = viewW / 2.0 / tan(Math.toRadians(32.5)) }
 
+    // 螢幕點 ↔ 世界方向（R：裝置→世界；裝置座標 x 右、y 上、z 朝向使用者）
+    private fun toWorld(x: Float, y: Float, r: FloatArray): DoubleArray {
+        val f = if (fView > 0) fView else viewW / 1.4
+        val dx = (x - viewW / 2.0) / f; val dy = -(y - viewH / 2.0) / f
+        val n = sqrt(dx * dx + dy * dy + 1)
+        val a = dx / n; val b = dy / n; val c = -1.0 / n
+        return doubleArrayOf(r[0] * a + r[1] * b + r[2] * c, r[3] * a + r[4] * b + r[5] * c, r[6] * a + r[7] * b + r[8] * c)
+    }
+    private fun toScreen(d: DoubleArray, r: FloatArray): Pair<Float, Float>? {
+        val f = if (fView > 0) fView else viewW / 1.4
+        val dx = r[0] * d[0] + r[3] * d[1] + r[6] * d[2]
+        val dy = r[1] * d[0] + r[4] * d[1] + r[7] * d[2]
+        val dz = r[2] * d[0] + r[5] * d[1] + r[8] * d[2]
+        if (-dz < 0.1) return null
+        return (viewW / 2.0 + f * dx / -dz).toFloat() to (viewH / 2.0 - f * dy / -dz).toFloat()
+    }
+    private fun predictedDir(t: PersonTrack, now: Long): DoubleArray {
+        val dt = min(600L, max(0L, now - t.detT)) / 1000.0
+        val p = DoubleArray(3) { t.dir[it] + t.vel[it] * dt }
+        val n = sqrt(p[0] * p[0] + p[1] * p[1] + p[2] * p[2]); return DoubleArray(3) { p[it] / n }
+    }
+    private fun rectAt(t: PersonTrack, r: FloatArray, now: Long): RectF? {
+        val c = toScreen(predictedDir(t, now), r) ?: return null
+        return RectF(c.first - t.w / 2, c.second - t.h / 2, c.first + t.w / 2, c.second + t.h / 2)
+    }
+
+    private fun feature(bmp: Bitmap, r: RectF): FloatArray {
+        val h = FloatArray(64); var n = 0f
+        val x0 = r.left + r.width() * 0.2f; val x1 = r.right - r.width() * 0.2f
+        val y0 = r.top + r.height() * 0.15f; val y1 = r.top + r.height() * 0.7f
+        for (i in 0 until 12) for (j in 0 until 16) {
+            val x = (x0 + (x1 - x0) * i / 11f).toInt(); val y = (y0 + (y1 - y0) * j / 15f).toInt()
+            if (x < 0 || y < 0 || x >= bmp.width || y >= bmp.height) continue
+            val c = bmp.getPixel(x, y)
+            h[((c shr 22) and 3) * 16 + ((c shr 14) and 3) * 4 + ((c shr 6) and 3)] += 1f; n++
+        }
+        if (n > 0) for (k in h.indices) h[k] /= n
+        return h
+    }
+    private fun featDist(a: FloatArray, b: FloatArray): Float {
+        if (a.size != 64 || b.size != 64) return 0.5f
+        var bc = 0f; for (i in 0 until 64) bc += sqrt(a[i] * b[i])
+        return (1 - bc).coerceIn(0f, 1f)
+    }
+
     fun process(img: ImageProxy) {
+        val now = SystemClock.uptimeMillis()
+        if (now - lastRun < intervalMs) { img.close(); return }      // 省電：依情況跳過影格
         val d = det
+        val rot = rotProvider?.invoke()?.copyOf()
         try {
-            val rot = img.imageInfo.rotationDegrees
+            val t0 = SystemClock.uptimeMillis()
+            val rd = img.imageInfo.rotationDegrees
             var bmp: Bitmap = img.toBitmap()
-            if (rot != 0) bmp = Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, Matrix().apply { postRotate(rot.toFloat()) }, true)
+            if (rd != 0) bmp = Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, Matrix().apply { postRotate(rd.toFloat()) }, true)
             val (s, ox, oy) = mapping(bmp.width, bmp.height)
-            if (d == null) return
-            val res = d.detectForVideo(BitmapImageBuilder(bmp).build(), System.currentTimeMillis())
-            val boxes = res.detections().map {
+            if (d == null || rot == null) return
+            if (lastRun > 0) fps = 0.8 * fps + 0.2 * 1000.0 / max(1L, now - lastRun)
+            lastRun = now
+            val res = d.detect(BitmapImageBuilder(bmp).build())
+            val dets = res.detections().mapNotNull {
                 val name = it.categories().firstOrNull()?.categoryName() ?: "person"
-                RectF(it.boundingBox().left * s + ox, it.boundingBox().top * s + oy, it.boundingBox().right * s + ox, it.boundingBox().bottom * s + oy) to (if (name == "person") "person" else "vehicle")
-            }.filter { it.first.height() > 24 }
-            val now = System.currentTimeMillis(); if (lastT > 0) fps = 0.8 * fps + 0.2 * 1000.0 / maxOf(1L, now - lastT); lastT = now
-            lastPersons = boxes.count { it.second == "person" }; lastVehicles = boxes.size - lastPersons
-            update(boxes)
-        } catch (e: Throwable) { error = "人物偵測錯誤：" + (e.message ?: "") } finally { img.close() }
+                val bb = it.boundingBox()
+                if (bb.height() < 8) null
+                else Triple(RectF(bb.left * s + ox, bb.top * s + oy, bb.right * s + ox, bb.bottom * s + oy), if (name == "person") "person" else "vehicle", feature(bmp, bb))
+            }
+            latencyMs = 0.8 * latencyMs + 0.2 * (SystemClock.uptimeMillis() - t0)
+            lastPersons = dets.count { it.second == "person" }; lastVehicles = dets.size - lastPersons
+            update(dets, rot, now)
+        } catch (e: Throwable) { error = "人車偵測錯誤：" + (e.message ?: "") } finally { img.close() }
     }
 
     private fun iou(a: RectF, b: RectF): Float {
@@ -94,24 +163,67 @@ class PersonDetector(ctx: Context) {
         return if (u <= 0) 0f else i / u
     }
 
-    @Synchronized private fun update(boxes: List<Pair<RectF, String>>) {
-        val now = System.currentTimeMillis().toDouble()
-        val used = HashSet<Int>()
-        for ((b, cls) in boxes) {
-            var best: PersonTrack? = null; var bi = 0.2f
-            for (t in work.values) if (t.id !in used && t.cls == cls) { val v = iou(t.rect, b); if (v > bi) { bi = v; best = t } }
-            val t = best ?: PersonTrack(nextId++, b, cls).also { work[it.id] = it }
-            used += t.id; t.miss = 0; t.hits++
-            t.rect = if (best != null) RectF(0.5f * t.rect.left + 0.5f * b.left, 0.5f * t.rect.top + 0.5f * b.top, 0.5f * t.rect.right + 0.5f * b.right, 0.5f * t.rect.bottom + 0.5f * b.bottom) else b
-            // 人物框高 → 距離（假設身高 1.65 m；坐著或被切到時會偏遠，只用於過濾不合理配對）
-            val dep = if (fView > 0) fView * (if (cls == "person") 1.65 else 1.5) / b.height() else 0.0
-            t.depth = if (t.depth == 0.0) dep else 0.7 * t.depth + 0.3 * dep
-            t.hist.addLast(now to (b.centerY() / b.height()).toDouble())   // 用原始框（未平滑）保留步態訊號
-            while (t.hist.isNotEmpty() && now - t.hist.first().first > 6000) t.hist.removeFirst()
+    private data class Pr(val cost: Float, val d: Int, val id: Int)
+
+    @Synchronized private fun update(dets: List<Triple<RectF, String, FloatArray>>, rot: FloatArray, now: Long) {
+        val tms = System.currentTimeMillis().toDouble()
+        val pred = HashMap<Int, RectF>()
+        for ((id, t) in work) rectAt(t, rot, now)?.let { pred[id] = it }
+        val pairs = ArrayList<Pr>()
+        for (i in dets.indices) {
+            val (r, cls, feat) = dets[i]
+            for ((id, t) in work) {
+                if (t.cls != cls) continue
+                val pr = pred[id] ?: continue
+                val ov = iou(pr, r)
+                val diag = max(40f, hypot(r.width(), r.height()))
+                val cd = hypot(pr.centerX() - r.centerX(), pr.centerY() - r.centerY()) / diag
+                val sz = abs(ln(max(1f, r.height()) / max(1f, pr.height())))
+                if (ov < 0.05f && cd > 0.9f) continue
+                val cost = (1 - ov) * 0.45f + min(cd, 1.5f) * 0.3f + min(sz, 1f) * 0.15f + featDist(t.feat, feat) * 0.5f
+                if (cost < 0.85f) pairs += Pr(cost, i, id)
+            }
         }
-        for (t in work.values.toList()) if (t.id !in used) { t.miss++; if (t.miss > 6) work.remove(t.id) }
-        tracks = work.filter { it.value.miss <= 2 }.mapValues { it.value }
+        pairs.sortBy { it.cost }
+        val usedD = HashSet<Int>(); val usedT = HashSet<Int>(); val assign = HashMap<Int, Int>()
+        for (p in pairs) if (p.d !in usedD && p.id !in usedT) { assign[p.d] = p.id; usedD += p.d; usedT += p.id }
+        for (i in dets.indices) {
+            val (r, cls, feat) = dets[i]
+            val t = assign[i]?.let { work[it] } ?: PersonTrack(nextId++, r, cls).also { work[it.id] = it }
+            val meas = toWorld(r.centerX(), r.centerY(), rot)
+            if (t.hits == 0) { t.dir = meas; t.vel = DoubleArray(3) }
+            else {
+                val dt = (now - t.detT).coerceIn(30L, 1000L) / 1000.0
+                val pp = DoubleArray(3) { t.dir[it] + t.vel[it] * dt }
+                val res = DoubleArray(3) { meas[it] - pp[it] }
+                val nd = DoubleArray(3) { pp[it] + res[it] * 0.65 }
+                val nn = sqrt(nd[0] * nd[0] + nd[1] * nd[1] + nd[2] * nd[2])
+                t.dir = DoubleArray(3) { nd[it] / nn }
+                val ov = t.vel
+                t.vel = DoubleArray(3) { (ov[it] + res[it] * 0.25 / dt).coerceIn(-1.5, 1.5) }
+            }
+            val dep = if (fView > 0) fView * (if (cls == "person") 1.65 else 1.5) / r.height() else 0.0
+            t.depth = if (t.hits == 0) dep else 0.7 * t.depth + 0.3 * dep
+            t.w = if (t.hits == 0) r.width() else t.w * 0.5f + r.width() * 0.5f
+            t.h = if (t.hits == 0) r.height() else t.h * 0.5f + r.height() * 0.5f
+            val of = t.feat
+            t.feat = if (of.size == 64) FloatArray(64) { of[it] * 0.8f + feat[it] * 0.2f } else feat
+            t.rect = r; t.detT = now; t.lastSeen = now; t.hits++; t.miss = 0
+            t.hist.addLast(tms to (r.centerY() / r.height()).toDouble())
+            while (t.hist.isNotEmpty() && tms - t.hist.first().first > 6000) t.hist.removeFirst()
+        }
+        for (t in work.values) if (t.id !in usedT && t.detT < now) t.miss++
+        work.values.removeAll { now - it.lastSeen > (if (it.hits >= 3) 1000 else 400) }
+        tracks = HashMap(work)
     }
+
+    /** 每幀呼叫：依目前手機朝向與目標速度更新框（標籤即時跟隨） */
+    @Synchronized fun predict(rot: FloatArray?) {
+        val r = rot ?: return
+        val now = SystemClock.uptimeMillis()
+        for (t in work.values) if (t.hits > 0) rectAt(t, r, now)?.let { t.rect = it }
+    }
+    val anyMoving: Boolean get() = tracks.values.any { abs(it.vel[0]) + abs(it.vel[1]) + abs(it.vel[2]) > 0.15 }
 
     @Synchronized fun histOf(t: PersonTrack): List<Pair<Double, Double>> = t.hist.toList()
 
