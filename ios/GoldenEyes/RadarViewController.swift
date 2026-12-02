@@ -181,7 +181,7 @@ final class RadarViewController: UIViewController, ARSessionDelegate {
         if let h = location.heading { body["heading"] = Int(h) }
         if loc.verticalAccuracy > 0 { body["alt"] = loc.altitude; body["alt_acc"] = loc.verticalAccuracy }
         if myEid != 0 { body["ble_eid"] = Int(myEid) }
-        if let m = motion.encoded { body["motion"] = m; body["motion_t"] = Int(motion.lastT + fusion.serverOffsetMs) }
+        if let m = motion.encoded { body["motion"] = m; body["motion_t"] = si(motion.lastT + fusion.serverOffsetMs) }
         let sentAt = Date().timeIntervalSince1970 * 1000
         Task { @MainActor in
             defer {
@@ -294,13 +294,13 @@ final class RadarViewController: UIViewController, ARSessionDelegate {
     private var nearKey = ""
     private func renderNear(_ list: [NearItem]) {
         // 距離以 2 m 為單位才重建，避免按鈕一直被重建而按不到
-        let key = list.map { "\($0.entity.id):\(Int($0.distance / 2)):\($0.source.prefix(4))" }.joined(separator: ",")
+        let key = list.map { "\($0.entity.id):\(si($0.distance / 2)):\($0.source.prefix(4))" }.joined(separator: ",")
         guard key != nearKey else { return }; nearKey = key
         nearBar.arrangedSubviews.forEach { $0.removeFromSuperview() }
         nearScroll.isHidden = list.isEmpty; nearTitle.isHidden = list.isEmpty
         for n in list {
             let b = UIButton(type: .system)
-            b.setTitle("\(n.entity.name.prefix(10))  \(n.entity.kind == "building" ? n.source : "約 \(max(1, Int(n.distance.rounded())))m · \(n.source)")", for: .normal)
+            b.setTitle("\(n.entity.name.prefix(10))  \(n.entity.kind == "building" ? n.source : "約 \(max(1, si(n.distance.rounded())))m · \(n.source)")", for: .normal)
             b.titleLabel?.font = .systemFont(ofSize: 14, weight: .bold)
             b.setTitleColor(UIColor(white: 0.1, alpha: 1), for: .normal)
             b.backgroundColor = .white; b.layer.cornerRadius = 20; b.layer.borderWidth = 2; b.layer.borderColor = BubbleView.dotColor(n.entity).cgColor
@@ -312,14 +312,14 @@ final class RadarViewController: UIViewController, ARSessionDelegate {
     }
     private var edgeKey = ""
     private func renderEdges(_ list: [EdgeItem]) {
-        let key = list.map { "\($0.entity.id)\($0.left)\(Int($0.distance / 5))" }.joined()
+        let key = list.map { "\($0.entity.id)\($0.left)\(si($0.distance / 5))" }.joined()
         guard key != edgeKey else { return }; edgeKey = key
         [edgeLeft, edgeRight].forEach { s in s.arrangedSubviews.forEach { $0.removeFromSuperview() } }
         for (i, e) in list.sorted(by: { $0.distance < $1.distance }).enumerated() where i < 8 {
             let l = PaddingLabel(); l.font = .systemFont(ofSize: 12, weight: .semibold); l.textColor = .white
             l.backgroundColor = UIColor.black.withAlphaComponent(0.65); l.layer.cornerRadius = 12; l.clipsToBounds = true
             l.layer.borderColor = BubbleView.color(e.entity.kind).cgColor; l.layer.borderWidth = 1.5
-            l.text = e.left ? "‹ \(e.entity.name.prefix(8)) \(Int(e.distance))m" : "\(e.entity.name.prefix(8)) \(Int(e.distance))m ›"
+            l.text = e.left ? "‹ \(e.entity.name.prefix(8)) \(si(e.distance))m" : "\(e.entity.name.prefix(8)) \(si(e.distance))m ›"
             (e.left ? edgeLeft : edgeRight).addArrangedSubview(l)
         }
     }
@@ -439,7 +439,7 @@ final class RadarViewController: UIViewController, ARSessionDelegate {
             let u = (e.platform == "ios" && e.uwb) ? uwb.describe(e.ref) : (nil, e.platform == "ios" ? "對方手機沒有 UWB" : e.platform == "android" ? "對方是 Android（iPhone↔Android 無 UWB 互通）" : "對方用網頁版")
             let m = fusion.lastMethod[e.id]?.rawValue ?? "附近列"
             peers.append(row(u.0 == true ? true : (bleS != nil ? nil : false), "\(e.name)：目前以「\(m)」顯示",
-                             "平台 \(e.platform) · GPS 距離 \(gd < 0 ? "?" : String(Int(gd)))m · 藍牙 \(bleS.map { String(format: "%.1fm", $0.dist) } ?? "未偵測") · UWB \(u.1)"))
+                             "平台 \(e.platform) · GPS 距離 \(gd < 0 ? "?" : String(si(gd)))m · 藍牙 \(bleS.map { String(format: "%.1fm", $0.dist) } ?? "未偵測") · UWB \(u.1)"))
         }
         rows.append(row(push.connected ? true : (push.unavailable ? nil : false), push.connected ? "即時推播：已連線（有人移動會立即更新）" : push.unavailable ? "即時推播：這台伺服器不支援（共享主機），改用每 1–2 秒同步" : "即時推播：連線中…", ""))
         return ["rows": rows, "peers": peers, "net": NetStats.shared.dict, "app_ver": Config.version]
@@ -501,3 +501,6 @@ final class PaddingLabel: UILabel {
     override func drawText(in rect: CGRect) { super.drawText(in: rect.inset(by: insets)) }
     override var intrinsicContentSize: CGSize { let s = super.intrinsicContentSize; return CGSize(width: s.width + insets.left + insets.right, height: s.height + insets.top + insets.bottom) }
 }
+
+/// 安全轉整數：NaN／無限大不會讓 App 閃退
+func si(_ d: Double) -> Int { d.isFinite ? Int(max(-9e15, min(9e15, d))) : 0 }

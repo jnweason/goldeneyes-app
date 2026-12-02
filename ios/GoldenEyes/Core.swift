@@ -15,7 +15,7 @@ enum Config {
         get { UserDefaults.standard.string(forKey: "ge.token") }
         set { UserDefaults.standard.set(newValue, forKey: "ge.token") }
     }
-    static let version = "1.4.0"
+    static let version = "1.4.1"
 }
 
 // MARK: - 伺服器回應時間統計（最近 20 次同步）

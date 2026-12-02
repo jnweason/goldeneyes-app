@@ -73,49 +73,43 @@ final class PersonDetector {
                 o.categoryAllowlist = ["person", "car", "truck", "bus", "motorcycle", "bicycle"]
                 return try ObjectDetector(options: o)
             }
-            if let d = try? make(true) { mp = d; engine = "MediaPipe GPU（人、汽車、機車、公車、卡車、腳踏車）" }
-            else if let d = try? make(false) { mp = d; engine = "MediaPipe CPU（人、汽車、機車、公車、卡車、腳踏車）" }
+            // 只用 CPU：GPU 模式在部分 iPhone 上會讓 App 直接閃退（1.4.0 的問題），輸入已縮小到 384 px，CPU 速度足夠
+            if let d = try? make(false) { mp = d; engine = "MediaPipe（人、汽車、機車、公車、卡車、腳踏車）" }
             else { error = "MediaPipe 無法啟動，改用 Apple Vision" }
         } else { error = "找不到偵測模型檔，改用 Apple Vision（僅人體）" }
         #endif
     }
 
-    // MARK: 縮小並轉正影像（GPU 處理），模型輸入只需 320 px，送 384 px 已足夠
-    private func makeInput(_ buffer: CVPixelBuffer) -> CVPixelBuffer? {
+    // MARK: 縮小並轉正影像（384 px；1.3.0 已驗證可用的 CGImage 方式）
+    struct Input { let cg: CGImage; let rgba: [UInt8]; let w: Int; let h: Int }
+    private func makeInput(_ buffer: CVPixelBuffer) -> Input? {
         let up = CIImage(cvPixelBuffer: buffer).oriented(.right)
         let s = 384 / max(up.extent.width, up.extent.height)
         var img = up.transformed(by: CGAffineTransform(scaleX: s, y: s))
         img = img.transformed(by: CGAffineTransform(translationX: -img.extent.minX, y: -img.extent.minY))
-        let size = CGSize(width: floor(img.extent.width), height: floor(img.extent.height))
-        if pool == nil || size != poolSize {
-            let attrs: [String: Any] = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
-                                        kCVPixelBufferWidthKey as String: Int(size.width), kCVPixelBufferHeightKey as String: Int(size.height),
-                                        kCVPixelBufferIOSurfacePropertiesKey as String: [String: Any]()]
-            var p: CVPixelBufferPool?
-            CVPixelBufferPoolCreate(nil, [kCVPixelBufferPoolMinimumBufferCountKey as String: 3] as CFDictionary, attrs as CFDictionary, &p)
-            pool = p; poolSize = size
+        guard let cg = ci.createCGImage(img, from: CGRect(x: 0, y: 0, width: floor(img.extent.width), height: floor(img.extent.height))) else { return nil }
+        let w = cg.width, h = cg.height
+        guard w > 8, h > 8 else { return nil }
+        var px = [UInt8](repeating: 0, count: w * h * 4)
+        let ok: Bool = px.withUnsafeMutableBytes { raw in
+            guard let ctx = CGContext(data: raw.baseAddress, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
+                                      space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return false }
+            ctx.draw(cg, in: CGRect(x: 0, y: 0, width: w, height: h)); return true
         }
-        guard let pool else { return nil }
-        var out: CVPixelBuffer?
-        CVPixelBufferPoolCreatePixelBuffer(nil, pool, &out)
-        guard let out else { return nil }
-        ci.render(img, to: out)
-        return out
+        return ok ? Input(cg: cg, rgba: px, w: w, h: h) : nil
     }
 
     /// 外觀特徵：框內上半身（衣著）區域的 4×4×4 顏色直方圖
-    private static func feature(_ buf: CVPixelBuffer, _ r: CGRect) -> [Float] {
-        CVPixelBufferLockBaseAddress(buf, .readOnly); defer { CVPixelBufferUnlockBaseAddress(buf, .readOnly) }
-        guard let base = CVPixelBufferGetBaseAddress(buf) else { return [] }
-        let W = CVPixelBufferGetWidth(buf), H = CVPixelBufferGetHeight(buf), rb = CVPixelBufferGetBytesPerRow(buf)
+    private static func feature(_ inp: Input, _ r: CGRect) -> [Float] {
+        guard r.minX.isFinite, r.minY.isFinite, r.width.isFinite, r.height.isFinite, r.width > 2, r.height > 2 else { return [] }
         var h = [Float](repeating: 0, count: 64); var n: Float = 0
         let x0 = r.minX + r.width * 0.2, x1 = r.maxX - r.width * 0.2
         let y0 = r.minY + r.height * 0.15, y1 = r.minY + r.height * 0.7
         for i in 0..<12 { for j in 0..<16 {
-            let x = Int(x0 + (x1 - x0) * CGFloat(i) / 11), y = Int(y0 + (y1 - y0) * CGFloat(j) / 15)
-            guard x >= 0, x < W, y >= 0, y < H else { continue }
-            let p = base.advanced(by: y * rb + x * 4).assumingMemoryBound(to: UInt8.self)
-            let b = Int(p[0]) >> 6, g = Int(p[1]) >> 6, rr = Int(p[2]) >> 6
+            let fx = x0 + (x1 - x0) * CGFloat(i) / 11, fy = y0 + (y1 - y0) * CGFloat(j) / 15
+            guard fx >= 0, fy >= 0, fx < CGFloat(inp.w), fy < CGFloat(inp.h) else { continue }
+            let o = (Int(fy) * inp.w + Int(fx)) * 4
+            let rr = Int(inp.rgba[o]) >> 6, g = Int(inp.rgba[o + 1]) >> 6, b = Int(inp.rgba[o + 2]) >> 6
             h[rr * 16 + g * 4 + b] += 1; n += 1
         } }
         return n > 0 ? h.map { $0 / n } : []
@@ -145,11 +139,11 @@ final class PersonDetector {
             guard let self else { return }
             let t0 = CACurrentMediaTime()
             guard let input = self.makeInput(buffer) else { DispatchQueue.main.async { self.busy = false }; return }
-            let W = CGFloat(CVPixelBufferGetWidth(input)), H = CGFloat(CVPixelBufferGetHeight(input))
+            let W = CGFloat(input.w), H = CGFloat(input.h)
             var boxes: [(r: CGRect, cls: String)] = []     // 直立影像像素座標
             var usedMP = false
             #if canImport(MediaPipeTasksVision)
-            if let det = self.mp, let mpi = try? MPImage(pixelBuffer: input), let res = try? det.detect(image: mpi) {
+            if let det = self.mp, let mpi = try? MPImage(uiImage: UIImage(cgImage: input.cg)), let res = try? det.detect(image: mpi) {
                 usedMP = true
                 for d in res.detections {
                     guard let c = d.categories.first, let name = c.categoryName else { continue }
@@ -160,7 +154,7 @@ final class PersonDetector {
             if !usedMP {
                 let req = VNDetectHumanRectanglesRequest()
                 req.upperBodyOnly = false
-                try? VNImageRequestHandler(cvPixelBuffer: input, orientation: .up, options: [:]).perform([req])
+                try? VNImageRequestHandler(cgImage: input.cg, orientation: .up, options: [:]).perform([req])
                 for o in (req.results ?? []) where o.confidence > 0.5 {
                     let b = o.boundingBox
                     boxes.append((CGRect(x: b.minX * W, y: (1 - b.maxY) * H, width: b.width * W, height: b.height * H), "person"))
@@ -170,7 +164,7 @@ final class PersonDetector {
             func toRaw(_ px: CGFloat, _ py: CGFloat) -> CGPoint { CGPoint(x: py, y: 1 - px) }
             func toView(_ raw: CGPoint) -> CGPoint { let n = raw.applying(display); return CGPoint(x: n.x * viewSize.width, y: n.y * viewSize.height) }
             var out: [Det] = []
-            for (pb, cls) in boxes where pb.height > 8 {
+            for (pb, cls) in boxes where pb.height > 8 && pb.minX.isFinite && pb.minY.isFinite && pb.width.isFinite {
                 let b = CGRect(x: pb.minX / W, y: pb.minY / H, width: pb.width / W, height: pb.height / H)
                 let a = toView(toRaw(b.minX, b.minY)), c = toView(toRaw(b.maxX, b.maxY))
                 let r = CGRect(x: min(a.x, c.x), y: min(a.y, c.y), width: abs(c.x - a.x), height: abs(c.y - a.y))
@@ -184,7 +178,9 @@ final class PersonDetector {
                 let px = Float(Double(rc.x) * imgW), py = Float(Double(rc.y) * imgH)
                 let ray = simd_normalize(simd_float3((px - intr[2][0]) / intr[0][0], -(py - intr[2][1]) / intr[1][1], -1))
                 let w4 = camT * simd_float4(ray, 0)
-                out.append(Det(rect: r, cls: cls, lidar: lid, dir: simd_normalize(simd_float3(w4.x, w4.y, w4.z)),
+                let dir = simd_normalize(simd_float3(w4.x, w4.y, w4.z))
+                guard dir.x.isFinite, dir.y.isFinite, dir.z.isFinite, r.minX.isFinite, r.minY.isFinite else { continue }
+                out.append(Det(rect: r, cls: cls, lidar: lid, dir: dir,
                                feat: PersonDetector.feature(input, pb)))
             }
             let p0 = CGPoint(x: 0, y: 0.5).applying(display), p1 = CGPoint(x: 1, y: 0.5).applying(display)
@@ -232,6 +228,7 @@ final class PersonDetector {
         let inv = cam.transform.inverse * simd_float4(p, 1)
         if inv.z > -0.1 { return nil }                       // 跑到相機背後
         let c = cam.projectPoint(p, orientation: .portrait, viewportSize: viewSize)
+        guard c.x.isFinite, c.y.isFinite, abs(c.x) < 20000, abs(c.y) < 20000 else { return nil }
         return CGRect(x: c.x - t.size.width / 2, y: c.y - t.size.height / 2, width: t.size.width, height: t.size.height)
     }
 
@@ -261,14 +258,16 @@ final class PersonDetector {
         for p in pairs where !usedD.contains(p.d) && !usedT.contains(p.id) { assign[p.d] = p.id; usedD.insert(p.d); usedT.insert(p.id) }
 
         for (i, d) in dets.enumerated() {
-            let pin = d.rect.height > 4 ? fy * (d.cls == "person" ? 1.65 : 1.5) / Double(d.rect.height) : 3
+            var pin = d.rect.height > 4 && fy > 0 ? fy * (d.cls == "person" ? 1.65 : 1.5) / Double(d.rect.height) : 3
+            if !pin.isFinite || pin <= 0 { pin = 3 }
             let id: Int
             if let a = assign[i] { id = a } else { id = nextId; nextId += 1 }
             var t = tracks[id] ?? PersonTrack(id: id, cls: d.cls, rect: d.rect, lastSeen: captureT)
             let dist0 = d.lidar ?? pin
             t.depth = t.hits == 0 ? dist0 : 0.7 * t.depth + 0.3 * dist0
             t.lidar = d.lidar != nil
-            let meas = camPos + d.dir * Float(max(0.8, t.depth))
+            if !t.depth.isFinite || t.depth <= 0 { t.depth = 3 }
+            let meas = camPos + d.dir * Float(min(300, max(0.8, t.depth)))
             if t.hits == 0 { t.pos = meas; t.vel = .zero }
             else {
                 // α-β 濾波：位置與速度

@@ -15,7 +15,6 @@ import android.os.SystemClock
 import androidx.camera.core.ImageProxy
 import com.google.mediapipe.framework.image.BitmapImageBuilder
 import com.google.mediapipe.tasks.core.BaseOptions
-import com.google.mediapipe.tasks.core.Delegate
 import com.google.mediapipe.tasks.vision.core.RunningMode
 import com.google.mediapipe.tasks.vision.objectdetector.ObjectDetector
 import kotlin.math.*
@@ -56,15 +55,14 @@ class PersonDetector(ctx: Context) {
 
     init {
         fun make(gpu: Boolean): ObjectDetector {
-            val base = BaseOptions.builder().setModelAssetPath("efficientdet_lite0.tflite").apply { if (gpu) setDelegate(Delegate.GPU) }.build()
+            val base = BaseOptions.builder().setModelAssetPath("efficientdet_lite0.tflite").build()
             val opts = ObjectDetector.ObjectDetectorOptions.builder().setBaseOptions(base)
                 .setRunningMode(RunningMode.IMAGE).setMaxResults(15).setScoreThreshold(0.35f)
                 .setCategoryAllowlist(listOf("person", "car", "truck", "bus", "motorcycle", "bicycle")).build()
             return ObjectDetector.createFromOptions(ctx, opts)
         }
-        try { det = make(true); engine = "MediaPipe GPU（人、汽車、機車、公車、卡車、腳踏車）" } catch (e: Throwable) {
-            try { det = make(false); engine = "MediaPipe CPU（人、汽車、機車、公車、卡車、腳踏車）" } catch (e2: Throwable) { error = "人車偵測無法啟動：" + (e2.message ?: "") }
-        }
+        // 只用 CPU：GPU 模式必須在同一條執行緒建立與使用，否則會閃退；輸入影像已縮小，CPU 速度足夠
+        try { det = make(false); engine = "MediaPipe（人、汽車、機車、公車、卡車、腳踏車）" } catch (e: Throwable) { error = "人車偵測無法啟動：" + (e.message ?: "") }
         try {
             val cm = ctx.getSystemService(Context.CAMERA_SERVICE) as CameraManager
             for (id in cm.cameraIdList) {

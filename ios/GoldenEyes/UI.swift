@@ -52,7 +52,7 @@ final class BubbleView: UIView {
     func configure(entity e: Entity, method: PlaceMethod, distance: Double, lod: Int) -> CGSize {
         entity = e
         let m = e.bubbleMessage
-        let k = "\(e.id)|\(e.name)|\(m)|\(e.isFriend)|\(showDebug ? method.rawValue + String(Int(distance)) : "")"
+        let k = "\(e.id)|\(e.name)|\(m)|\(e.isFriend)|\(showDebug ? method.rawValue + String(format: "%.0f", distance.isFinite ? distance : -1) : "")"
         if k == key, cachedSize != .zero {
             updateBlink(e); return cachedSize
         }
@@ -62,8 +62,8 @@ final class BubbleView: UIView {
             dot.backgroundColor = c; dot.layer.shadowColor = c.cgColor
             title.text = String(e.name.prefix(16))
             msg.text = m.isEmpty ? nil : "<\(m.prefix(28))>"
-            dbg.text = showDebug ? "\(method.rawValue) · \(String(format: "%.1f", distance))m" : nil
-            accessibilityLabel = "\(e.name)，\(m)，約 \(Int(distance.rounded())) 公尺"
+            dbg.text = showDebug ? "\(method.rawValue) · \(distance.isFinite ? String(format: "%.1f", distance) : "?")m" : nil
+            accessibilityLabel = "\(e.name)，\(m)" + (distance.isFinite && distance < 1e6 ? "，約 \(Int(distance.rounded())) 公尺" : "")
             setNeedsLayout()
         }
         updateBlink(e)
