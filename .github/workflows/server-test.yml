@@ -39,7 +39,7 @@ jobs:
           curl -fsS http://127.0.0.1:8090/status; echo
           curl -fsS -o /dev/null -w "靜態檔 %{http_code} %{content_type}\n" -H "$H" http://127.0.0.1/goldeneyes/vendor/mediapipe/vision_bundle.mjs
           curl -s -o /dev/null -w "設定檔保護 %{http_code}\n" -H "$H" http://127.0.0.1/goldeneyes/api/config.php
-          sudo /etc/cron.daily/goldeneyes-backup && ls -la /var/backups/goldeneyes
+          sudo /etc/cron.daily/goldeneyes-backup && sudo ls -la /var/backups/goldeneyes
           sudo ge-update
       - name: 失敗時輸出記錄
         if: failure()
