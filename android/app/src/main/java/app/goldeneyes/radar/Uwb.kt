@@ -28,11 +28,11 @@ class UwbSvc(private val ctx: Context, private val scope: CoroutineScope) {
     val activeCount get() = readings.values.count { System.currentTimeMillis() - it.t < 2000 }
 
     /** 每次同步後呼叫：對 60 m 內、同樣有 UWB 的 Android 用戶建立連線（最多 6 位） */
-    fun maintain(entities: List<Entity>, dist: (Entity) -> Double) {
+    fun maintain(entities: List<Entity>, near: Set<Int>, dist: (Entity) -> Double) {
         if (mgr == null || myId == 0) return
         val now = System.currentTimeMillis()
         val cands = entities.filter { it.kind == "person" || it.kind == "device" || it.kind == "vehicle" }
-            .filter { it.uwb && it.platform == "android" && dist(it) < 60 }.sortedBy { dist(it) }.take(6)
+            .filter { it.uwb && it.platform == "android" && (it.ref in near || dist(it) < 120) }.sortedBy { if (it.ref in near) 0.0 else dist(it) }.take(6)
         val keep = cands.map { it.ref }.toSet()
         for (id in sessions.keys.toList()) if (id !in keep) stop(id)
         for (e in cands) {

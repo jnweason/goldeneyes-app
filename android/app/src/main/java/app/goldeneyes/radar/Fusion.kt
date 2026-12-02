@@ -1,5 +1,6 @@
-// 黃金瞳 Android：多來源融合——決定每個人／車／裝置的氣泡放在畫面哪裡
-// 優先順序：① UWB 距離＋方向 ② 步態比對綁定人物框 ③ 單一候選規則 ④ GPS 方位（遠距）；近距離無法判定方向時放進「附近」列，絕不亂貼
+// 黃金瞳 Android：GE-Lock 多來源融合定位（與 iOS 同一套規則）
+// ① UWB 距離＋方向 ② UWB 距離＋影像 ③ 步態比對 ④ 影像鎖定（GPS 誤差錐內、距離吻合的唯一人／車框）
+// ⑤ 近距推定 ⑥ GPS 方位投影（平滑）；無法確定方向時放到「附近」列，絕不貼錯人
 package app.goldeneyes.radar
 
 import android.graphics.PointF
@@ -7,7 +8,7 @@ import android.location.Location
 import kotlin.math.*
 
 enum class PlaceMethod(val label: String, val verified: Boolean) {
-    UWB("UWB 測向", true), GAIT("步態比對", true), SINGLE("近距推定", false), GPS("GPS", false)
+    UWB("UWB 測向", true), UWB_VISION("UWB＋影像", true), GAIT("步態比對", true), VISION("影像鎖定", false), SINGLE("近距推定", false), GPS("GPS", false)
 }
 data class Placement(val entity: Entity, val point: PointF, val distance: Double, val method: PlaceMethod)
 data class NearItem(val entity: Entity, val distance: Double, val source: String)
@@ -18,7 +19,21 @@ class FusionEngine {
     private val usedMotionT = HashMap<Int, Double>()
     var gaitBind: Map<Int, Int> = emptyMap(); private set
     var singleBind: Map<Int, Int> = emptyMap(); private set
+    private val lockBind = HashMap<String, Pair<Int, Long>>()
+    private val smooth = HashMap<String, Triple<Double, Double, Long>>()
+    val lastMethod = HashMap<String, String>()
     var serverOffsetMs = 0.0
+
+    private fun cls(e: Entity) = if (e.kind == "vehicle") "vehicle" else "person"
+
+    private fun smoothed(e: Entity): Pair<Double, Double> {
+        val now = System.currentTimeMillis()
+        val s = smooth[e.id]
+        if (s == null || now - s.third > 10000) { smooth[e.id] = Triple(e.lat, e.lon, now); return e.lat to e.lon }
+        val a = if (Geo.distance(s.first, s.second, e.lat, e.lon) > 25) 1.0 else 0.25
+        val n = Triple(s.first + (e.lat - s.first) * a, s.second + (e.lon - s.second) * a, now)
+        smooth[e.id] = n; return n.first to n.second
+    }
 
     /** 每秒一次：累積步態證據並決定綁定 */
     fun evaluate(entities: List<Entity>, det: PersonDetector, ble: Map<Int, BleSighting>, uwb: Map<Int, UwbReading>, myLoc: Location?) {
@@ -39,6 +54,7 @@ class FusionEngine {
             usedMotionT[e.ref] = mt
             val endLocal = mt - serverOffsetMs
             for ((tid, tr) in tracks) {
+                if (tr.cls != cls(e)) continue
                 if (dist != null && tr.depth > 0 && abs(tr.depth - dist) > max(3.0, 0.8 * dist)) continue
                 val y = PersonDetector.resample(det.histOf(tr), endLocal) ?: continue
                 val s = Gait.score(acc, y) ?: continue
@@ -47,7 +63,6 @@ class FusionEngine {
                 m[tid] = (o.first + s) to (o.second + 1)
             }
         }
-        // 決策：平均分數 > 0.45、領先次佳 0.15、至少 2 個時間窗（模擬驗證錯綁率 0）
         data class R(val ref: Int, val tid: Int, val s: Double, val margin: Double)
         val ranked = evidence.mapNotNull { (ref, m) ->
             val avg = m.filter { it.value.second >= 2 }.map { it.key to it.value.first / it.value.second }.sortedByDescending { it.second }
@@ -57,8 +72,8 @@ class FusionEngine {
         val taken = HashSet<Int>(); val nb = HashMap<Int, Int>()
         for (r in ranked) if (r.s > 0.45 && r.margin > 0.15 && r.tid !in taken) { nb[r.ref] = r.tid; taken += r.tid }
         gaitBind = nb
-        val close = cands.filter { (it.second ?: 99.0) < 6 && nb[it.first.ref] == null }
-        val closeTracks = tracks.values.filter { it.depth > 0 && it.depth < 7 && it.id !in taken }
+        val close = cands.filter { (it.second ?: 99.0) < 7 && nb[it.first.ref] == null }
+        val closeTracks = tracks.values.filter { it.cls == "person" && it.depth > 0 && it.depth < 8 && it.id !in taken }
         singleBind = if (close.size == 1 && closeTracks.size == 1) mapOf(close[0].first.ref to closeTracks[0].id) else emptyMap()
     }
 
@@ -69,58 +84,83 @@ class FusionEngine {
         val claimed = HashSet<Int>()
         val now = System.currentTimeMillis()
 
-        fun projectDevice(dx: Double, dy: Double, dz: Double, e: Entity, d: Double, m: PlaceMethod, snap: Boolean) {
-            if (-dz < 0.05 * sqrt(dx * dx + dy * dy + dz * dz)) { edges += EdgeItem(e, d, dx < 0); return }
-            var x = (w / 2.0 + f * dx / -dz).toFloat(); var y = (h / 2.0 - f * dy / -dz).toFloat()
-            if (x < -30 || x > w + 30) { edges += EdgeItem(e, d, x < 0); return }
-            if (snap) {
-                tracks.values.firstOrNull { it.id !in claimed && x > it.rect.left - 24 && x < it.rect.right + 24 && y > it.rect.top - it.rect.height() * 0.5f && y < it.rect.bottom }?.let {
-                    claimed += it.id; x = it.rect.centerX(); y = it.rect.top - 6
-                }
-            }
-            out += Placement(e, PointF(x, y), d, m)
+        fun head(t: PersonTrack) = PointF(t.rect.centerX(), t.rect.top - 4)
+        fun put(e: Entity, p: PointF, d: Double, m: PlaceMethod) { out += Placement(e, p, d, m); lastMethod[e.id] = m.label }
+        fun screenDevice(dx: Double, dy: Double, dz: Double, e: Entity, d: Double): PointF? {
+            if (-dz < 0.05 * sqrt(dx * dx + dy * dy + dz * dz)) { edges += EdgeItem(e, d, dx < 0); return null }
+            val x = (w / 2.0 + f * dx / -dz).toFloat(); val y = (h / 2.0 - f * dy / -dz).toFloat()
+            if (x < -30 || x > w + 30) { edges += EdgeItem(e, d, x < 0); return null }
+            return PointF(x, y)
         }
-        fun projectWorld(east: Double, north: Double, up: Double, e: Entity, d: Double, m: PlaceMethod) {
-            val r = rot ?: return
-            val dx = r[0] * east + r[3] * north + r[6] * up
-            val dy = r[1] * east + r[4] * north + r[7] * up
-            val dz = r[2] * east + r[5] * north + r[8] * up
-            projectDevice(dx, dy, dz, e, d, m, false)
+        fun screenWorld(east: Double, north: Double, up: Double, e: Entity, d: Double): PointF? {
+            val r = rot ?: return null
+            return screenDevice(r[0] * east + r[3] * north + r[6] * up, r[1] * east + r[4] * north + r[7] * up, r[2] * east + r[5] * north + r[8] * up, e, d)
+        }
+        fun findBox(pt: PointF?, c: String, dist: Double?, gate: Float, unique: Boolean): PersonTrack? {
+            var l = tracks.values.filter { it.id !in claimed && it.cls == c && it.hits >= 2 }
+            if (pt != null) l = l.filter { abs(it.rect.centerX() - pt.x) < gate + it.rect.width() / 2 }
+            if (dist != null) l = l.filter { it.depth <= 0 || abs(it.depth - dist) < max(2.5, 0.6 * dist) }
+            if (l.isEmpty()) return null
+            if (l.size == 1) return l[0]
+            if (unique || pt == null) return null
+            val s = l.sortedBy { abs(it.rect.centerX() - pt.x) }
+            return if (abs(s[0].rect.centerX() - pt.x) * 2 < abs(s[1].rect.centerX() - pt.x)) s[0] else null
         }
 
-        for (e in entities) {
-            val gd = myLoc?.let { Geo.distance(it.latitude, it.longitude, e.lat, e.lon) } ?: 999.0
-            // ① UWB：距離＋到達角（以手機背面為前方）
+        val ordered = entities.sortedWith(compareByDescending<Entity> { e -> uwb[e.ref]?.let { r -> now - r.t < 1500 } ?: false }.thenByDescending { e -> gaitBind[e.ref] != null })
+        for (e in ordered) {
+            val (lat, lon) = if (e.movable) smoothed(e) else e.lat to e.lon
+            val gd = myLoc?.let { Geo.distance(it.latitude, it.longitude, lat, lon) } ?: 999.0
+            val c = cls(e)
+            // ① ② UWB
             val r = uwb[e.ref]
-            if (r != null && now - r.t < 1500 && r.distance != null) {
-                val az = r.azimuth; val el = r.elevation ?: 0.0
+            val rd = r?.distance
+            if (r != null && now - r.t < 1500 && rd != null) {
+                val az = r.azimuth
                 if (az != null) {
-                    val a = Math.toRadians(if (flipAz) -az else az); val b = Math.toRadians(el); val d = r.distance!!
-                    projectDevice(sin(a) * cos(b) * d, sin(b) * d + 0.35, -cos(a) * cos(b) * d, e, d, PlaceMethod.UWB, true); continue
+                    val a = Math.toRadians(if (flipAz) -az else az); val b = Math.toRadians(r.elevation ?: 0.0)
+                    val p = screenDevice(sin(a) * cos(b) * rd, sin(b) * rd + 0.35, -cos(a) * cos(b) * rd, e, rd) ?: continue
+                    val t = findBox(p, c, rd, 60f, false)
+                    if (t != null) { claimed += t.id; put(e, head(t), rd, PlaceMethod.UWB) } else put(e, p, rd, PlaceMethod.UWB)
+                    continue
                 }
-                near += NearItem(e, r.distance!!, "UWB 距離"); continue
+                val t = findBox(null, c, rd, 0f, true)
+                if (t != null) { claimed += t.id; put(e, head(t), rd, PlaceMethod.UWB_VISION); continue }
+                near += NearItem(e, rd, "UWB"); continue
             }
-            // ② ③ 綁定到人物框
+            // ③ ⑤ 綁定到人物框
             val tid = gaitBind[e.ref] ?: singleBind[e.ref]
             val tr = tid?.let { tracks[it] }
             if (tr != null && tr.id !in claimed) {
                 claimed += tr.id
-                out += Placement(e, PointF(tr.rect.centerX(), tr.rect.top - 6), if (tr.depth > 0) tr.depth else gd,
-                    if (gaitBind[e.ref] != null) PlaceMethod.GAIT else PlaceMethod.SINGLE); continue
+                put(e, head(tr), if (tr.depth > 0) tr.depth else gd, if (gaitBind[e.ref] != null) PlaceMethod.GAIT else PlaceMethod.SINGLE); continue
             }
-            // ④ GPS
             val b1 = e.bleEid?.let { ble[it] }
-            val sigma = hypot((myLoc?.accuracy ?: 20f).toDouble(), e.acc)
-            if (e.movable || e.kind == "sos") {
-                if (b1 != null && b1.dist < 12) { near += NearItem(e, b1.dist, "藍牙"); continue }
-                if (gd < max(10.0, 0.8 * sigma)) { near += NearItem(e, gd, "GPS"); continue }
-            }
+            val sigma = max(5.0, hypot((myLoc?.accuracy ?: 20f).toDouble(), e.acc))
             if (e.kind == "building" && gd < e.raw.optInt("radius_m", 40) + 20) { near += NearItem(e, gd, "你在建築內"); continue }
+            if (e.kind == "merchant" && gd < max(8.0, 0.6 * sigma)) { near += NearItem(e, gd, "就在這裡"); continue }
             val loc = myLoc ?: continue
-            val br = Math.toRadians(Geo.bearing(loc.latitude, loc.longitude, e.lat, e.lon))
+            val br = Math.toRadians(Geo.bearing(loc.latitude, loc.longitude, lat, lon))
             val dd = min(gd, 80.0)
-            val hgt = when (e.kind) { "merchant" -> 2.5; "building" -> 8.0; else -> 0.8 } * dd / max(gd, 1.0)
-            projectWorld(sin(br) * dd, cos(br) * dd, hgt, e, gd, PlaceMethod.GPS)
+            val hgt = (when { e.kind == "merchant" -> 2.5; e.kind == "building" -> 8.0; e.movable -> 0.3; else -> 0.8 }) * dd / max(gd, 1.0)
+            val estD = b1?.dist ?: gd
+            val tooClose = e.movable && (gd < max(8.0, 0.9 * sigma) || (b1 != null && b1.dist < 10))
+            val gp = screenWorld(sin(br) * dd, cos(br) * dd, hgt, e, gd) ?: continue
+            // ④ 影像鎖定
+            if (e.movable) {
+                val cone = min(60.0, Math.toDegrees(atan2(sigma, max(gd, 1.0))) + 4)
+                val gate = (f * tan(Math.toRadians(cone))).toFloat()
+                var t: PersonTrack? = null
+                val lb = lockBind[e.id]
+                if (lb != null && now - lb.second < 3000) {
+                    val t0 = tracks[lb.first]
+                    if (t0 != null && t0.id !in claimed && abs(t0.rect.centerX() - gp.x) < gate * 1.5f + t0.rect.width() / 2) t = t0
+                }
+                if (t == null) t = findBox(if (tooClose) null else gp, c, estD, gate, tooClose || gd < 25)
+                if (t != null) { claimed += t.id; lockBind[e.id] = t.id to now; put(e, head(t), if (t.depth > 0) t.depth else estD, PlaceMethod.VISION); continue }
+                if (tooClose) { near += NearItem(e, estD, if (b1 != null) "藍牙" else "GPS"); continue }
+            }
+            put(e, gp, gd, PlaceMethod.GPS)
         }
         return Triple(out, near, edges)
     }

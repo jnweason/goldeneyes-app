@@ -51,7 +51,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var nearBar: LinearLayout
     private lateinit var edgeLeft: LinearLayout
     private lateinit var edgeRight: LinearLayout
-    private lateinit var sosBtn: Button
+    private lateinit var sosBtn: SosHoldButton
+    private var serverVersion = ""
 
     private lateinit var location: LocationSvc
     private lateinit var orient: OrientationSvc
@@ -172,7 +173,9 @@ class MainActivity : AppCompatActivity() {
             AppState.entities = (d.optJSONArray("entities") ?: JSONArray()).objects().mapNotNull { Entity.parse(it) }
             visible = d.optInt("visible", 0) == 1
             (d.optJSONArray("uwb_inbox") ?: JSONArray()).objects().forEach { uwb.receive(it.optInt("from"), it.optString("kind"), it.optString("payload")) }
-            uwb.maintain(AppState.entities) { Geo.distance(loc.latitude, loc.longitude, it.lat, it.lon) }
+            serverVersion = d.optString("version", serverVersion)
+            val seen = AppState.entities.filter { e -> e.bleEid?.let { ble.sightings.containsKey(it) } ?: false }.map { it.ref }.toSet()
+            uwb.maintain(AppState.entities, seen) { Geo.distance(loc.latitude, loc.longitude, it.lat, it.lon) }
             syncError = null
             updateNotice(d); updateVisButton()
         } catch (e: ApiException) { if (e.unauthorized) logout() else syncError = e.message }
@@ -193,14 +196,15 @@ class MainActivity : AppCompatActivity() {
         val f = det?.fView?.takeIf { it > 0 } ?: (w / 2.0 / Math.tan(Math.toRadians(32.5)))
         val tracks = det?.tracks ?: emptyMap()
         val (places, near, edges) = fusion.place(AppState.entities, w, h, f, orient.rot, tracks, uwb.readings, ble.sightings, location.location, Config.flipAzimuth)
-        overlay.update(places, if (Config.showBoxes) tracks.values.map { RectF(it.rect) } else emptyList())
+        overlay.debug = Config.showBoxes
+        overlay.update(places, if (Config.showBoxes) tracks.values.map { RectF(it.rect) to it.cls } else emptyList())
         renderNear(near); renderEdges(edges)
         val st = ArrayList<String>()
         val l = location.location
         st += if (l != null) "GPS ±${l.accuracy.roundToInt()}m" else "等待 GPS…"
         st += if (uwb.supported) "UWB ${uwb.activeCount}" else "無 UWB"
         st += "藍牙 ${ble.sightings.size}"
-        st += "人物 ${tracks.size}"
+        st += "人 ${det?.lastPersons ?: 0} · 車 ${det?.lastVehicles ?: 0}"
         det?.error?.let { st += it }
         uwb.lastError?.let { st += it }
         syncError?.let { st += "同步失敗：$it" }
@@ -221,7 +225,7 @@ class MainActivity : AppCompatActivity() {
             b.text = "${n.entity.name.take(10)}  " + if (n.entity.kind == "building") n.source else "約 ${maxOf(1, n.distance.roundToInt())}m · ${n.source}"
             b.setTextColor(Color.rgb(25, 25, 25)); b.textSize = 14f; b.setTypeface(null, Typeface.BOLD)
             b.setPadding((14 * dp).toInt(), (8 * dp).toInt(), (14 * dp).toInt(), (8 * dp).toInt())
-            b.background = GradientDrawable().apply { setColor(Color.WHITE); cornerRadius = 20 * dp; setStroke((2 * dp).toInt(), BubbleOverlay.color(n.entity.kind)) }
+            b.background = GradientDrawable().apply { setColor(Color.WHITE); cornerRadius = 20 * dp; setStroke((2 * dp).toInt(), BubbleOverlay.dotColor(n.entity)) }
             b.setOnClickListener { openEntity(n.entity) }
             nearBar.addView(b, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { marginEnd = (8 * dp).toInt() })
         }
@@ -270,6 +274,7 @@ class MainActivity : AppCompatActivity() {
     }
     fun openPanel(p: String, data: JSONObject = JSONObject()) {
         data.put("entities", JSONArray(AppState.entities.map { it.raw }))
+        if (p == "diag") data.put("native", nativeDiag())
         val s = AppState.lastSync
         if (s.length() > 0) data.put("sync", JSONObject().put("place", s.opt("place") ?: JSONObject.NULL).put("drive_lock", s.optBoolean("drive_lock")))
         val l = location.location
@@ -290,7 +295,7 @@ class MainActivity : AppCompatActivity() {
             "建築、樓層與定位碼" to { openPanel("codes") },
             "屏蔽區" to { openPanel("zones") },
             "連線診斷" to { openPanel("diag") },
-            "顯示 / 隱藏人物偵測框" to { Config.showBoxes = !Config.showBoxes },
+            "偵錯：顯示人車偵測框與定位方式" to { Config.showBoxes = !Config.showBoxes },
             "UWB 方向左右反轉（校正用）" to { Config.flipAzimuth = !Config.flipAzimuth; toast(if (Config.flipAzimuth) "已反轉 UWB 左右方向" else "已恢復 UWB 預設方向") },
             "伺服器設定" to { askServer() },
         )
@@ -349,38 +354,44 @@ class MainActivity : AppCompatActivity() {
             nav.addView(b, LinearLayout.LayoutParams(0, (60 * dp).toInt(), 1f))
         }
         navRow.addView(nav, FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT, Gravity.BOTTOM))
-        sosBtn = Button(this).apply {
-            text = "SOS"; textSize = 17f; setTextColor(Color.WHITE); setTypeface(null, Typeface.BOLD)
-            background = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(Color.rgb(230, 56, 54)); setStroke((3 * dp).toInt(), Color.WHITE) }
+        sosBtn = SosHoldButton(this).apply {
+            onFire = { openPanel("sos", JSONObject().put("start", true)) }
+            onTap = { if (Config.sosActive) openPanel("sos") else toast("緊急求救：請按住 SOS 連續 3 秒") }
         }
-        setupSos()
-        navRow.addView(sosBtn, FrameLayout.LayoutParams((64 * dp).toInt(), (64 * dp).toInt(), Gravity.CENTER_HORIZONTAL or Gravity.BOTTOM).apply { bottomMargin = (8 * dp).toInt() })
+        navRow.addView(sosBtn, FrameLayout.LayoutParams((134 * dp).toInt(), (134 * dp).toInt(), Gravity.CENTER_HORIZONTAL or Gravity.BOTTOM).apply { bottomMargin = (-26 * dp).toInt() })
         bottom.addView(navRow)
         root.addView(bottom, FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT, Gravity.BOTTOM))
         setContentView(root)
         updateVisButton()
     }
 
-    /** SOS：按住 2.5 秒直接啟動；已啟動時點一下開啟求救面板 */
-    private fun setupSos() {
-        var job: Job? = null
-        sosBtn.setOnTouchListener { v, ev ->
-            when (ev.action) {
-                MotionEvent.ACTION_DOWN -> job = lifecycleScope.launch {
-                    delay(2500)
-                    v.performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS)
-                    openPanel("sos", JSONObject().put("start", true)); job = null
-                }
-                MotionEvent.ACTION_UP -> {
-                    if (job != null) {
-                        job?.cancel(); job = null
-                        if (Config.sosActive) openPanel("sos") else toast("緊急求救：請按住 SOS 約 3 秒")
-                    }
-                    v.performClick()
-                }
-                MotionEvent.ACTION_CANCEL -> { job?.cancel(); job = null }
+    /** 連線診斷（顯示在網頁面板） */
+    private fun nativeDiag(): JSONObject {
+        fun row(ok: Boolean?, t: String, sub: String = "") = JSONObject().put("ok", ok ?: JSONObject.NULL).put("t", t).put("s", sub)
+        val rows = JSONArray()
+        val l = location.location
+        rows.put(row(l != null, if (l != null) "GPS 已定位（±${l.accuracy.roundToInt()}m）" else "尚未取得 GPS", if ((l?.accuracy ?: 99f) > 20) "室內 GPS 誤差大，10 m 內改用 UWB／藍牙／影像判斷" else ""))
+        rows.put(row(orient.heading != null, if (orient.heading != null) "方向感測正常" else "沒有方向資料"))
+        val det = detector
+        rows.put(row(if (det?.error == null) true else false, "人車偵測：" + (det?.engine ?: "未啟動"), "每秒 ${"%.0f".format(det?.fps ?: 0.0)} 次 · 目前畫面 ${det?.lastPersons ?: 0} 人、${det?.lastVehicles ?: 0} 車" + (det?.error?.let { " · $it" } ?: "")))
+        rows.put(row(if (uwb.supported) true else null, if (uwb.supported) "UWB：支援（可與其他 UWB Android 精準測距測向）" else "UWB：此機型沒有", uwb.lastError ?: ""))
+        rows.put(row(true, "藍牙信標：偵測到 ${ble.sightings.size} 支黃金瞳裝置", if (AppState.myEid != 0) "我的臨時 ID ${AppState.myEid}" else "尚未取得臨時 ID"))
+        rows.put(row(syncError == null, if (syncError == null) "伺服器同步正常（後台版本 ${serverVersion.ifEmpty { "未知" }}）" else "同步失敗：$syncError", if (serverVersion.startsWith("1.0")) "後台仍是舊版，請執行一鍵部署更新網站" else ""))
+        val peers = JSONArray()
+        for (e in AppState.entities) {
+            if (!e.movable) continue
+            val gd = l?.let { Geo.distance(it.latitude, it.longitude, e.lat, e.lon).roundToInt().toString() } ?: "?"
+            val b = e.bleEid?.let { ble.sightings[it] }
+            val r = uwb.readings[e.ref]
+            val u = when {
+                r != null && System.currentTimeMillis() - r.t < 2000 -> "測距中 ${"%.2f".format(r.distance ?: -1.0)}m" + (if (r.azimuth != null) " · 有方向" else "")
+                e.platform == "android" && e.uwb && uwb.supported -> "建立中（雙方都需開著雷達畫面）"
+                e.platform == "ios" -> "對方是 iPhone（Android↔iPhone 無 UWB 互通）"
+                else -> "不支援"
             }
-            true
+            peers.put(row(if (r != null) true else if (b != null) null else false, "${e.name}：目前以「${fusion.lastMethod[e.id] ?: "附近列"}」顯示",
+                "平台 ${e.platform} · GPS 距離 ${gd}m · 藍牙 ${b?.let { "%.1fm".format(it.dist) } ?: "未偵測"} · UWB $u"))
         }
+        return JSONObject().put("rows", rows).put("peers", peers)
     }
 }

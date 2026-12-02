@@ -14,15 +14,21 @@ import com.google.mediapipe.tasks.vision.core.RunningMode
 import com.google.mediapipe.tasks.vision.objectdetector.ObjectDetector
 import kotlin.math.*
 
-class PersonTrack(val id: Int, var rect: RectF) {
+class PersonTrack(val id: Int, var rect: RectF, val cls: String) {
     var depth = 0.0
     var miss = 0
+    var hits = 0
     val hist = ArrayDeque<Pair<Double, Double>>()   // (本機毫秒, 框中心 y ÷ 框高)
 }
 
 class PersonDetector(ctx: Context) {
     private var det: ObjectDetector? = null
     var error: String? = null; private set
+    var engine = "MediaPipe（人、汽車、機車、公車、卡車、腳踏車）"; private set
+    @Volatile var lastPersons = 0; private set
+    @Volatile var lastVehicles = 0; private set
+    @Volatile var fps = 0.0; private set
+    private var lastT = 0L
     @Volatile var tracks: Map<Int, PersonTrack> = emptyMap(); private set
     private val work = HashMap<Int, PersonTrack>()
     private var nextId = 1
@@ -36,7 +42,7 @@ class PersonDetector(ctx: Context) {
             val opts = ObjectDetector.ObjectDetectorOptions.builder()
                 .setBaseOptions(BaseOptions.builder().setModelAssetPath("efficientdet_lite0.tflite").build())
                 .setRunningMode(RunningMode.VIDEO).setMaxResults(8).setScoreThreshold(0.38f)
-                .setCategoryAllowlist(listOf("person")).build()
+                .setCategoryAllowlist(listOf("person", "car", "truck", "bus", "motorcycle", "bicycle")).build()
             det = ObjectDetector.createFromOptions(ctx, opts)
         } catch (e: Throwable) { error = "人物偵測無法啟動：" + (e.message ?: "") }
         try {
@@ -72,8 +78,12 @@ class PersonDetector(ctx: Context) {
             val (s, ox, oy) = mapping(bmp.width, bmp.height)
             if (d == null) return
             val res = d.detectForVideo(BitmapImageBuilder(bmp).build(), System.currentTimeMillis())
-            val boxes = res.detections().map { RectF(it.boundingBox().left * s + ox, it.boundingBox().top * s + oy, it.boundingBox().right * s + ox, it.boundingBox().bottom * s + oy) }
-                .filter { it.height() > 40 }
+            val boxes = res.detections().map {
+                val name = it.categories().firstOrNull()?.categoryName() ?: "person"
+                RectF(it.boundingBox().left * s + ox, it.boundingBox().top * s + oy, it.boundingBox().right * s + ox, it.boundingBox().bottom * s + oy) to (if (name == "person") "person" else "vehicle")
+            }.filter { it.first.height() > 24 }
+            val now = System.currentTimeMillis(); if (lastT > 0) fps = 0.8 * fps + 0.2 * 1000.0 / maxOf(1L, now - lastT); lastT = now
+            lastPersons = boxes.count { it.second == "person" }; lastVehicles = boxes.size - lastPersons
             update(boxes)
         } catch (e: Throwable) { error = "人物偵測錯誤：" + (e.message ?: "") } finally { img.close() }
     }
@@ -84,17 +94,17 @@ class PersonDetector(ctx: Context) {
         return if (u <= 0) 0f else i / u
     }
 
-    @Synchronized private fun update(boxes: List<RectF>) {
+    @Synchronized private fun update(boxes: List<Pair<RectF, String>>) {
         val now = System.currentTimeMillis().toDouble()
         val used = HashSet<Int>()
-        for (b in boxes) {
-            var best: PersonTrack? = null; var bi = 0.25f
-            for (t in work.values) if (t.id !in used) { val v = iou(t.rect, b); if (v > bi) { bi = v; best = t } }
-            val t = best ?: PersonTrack(nextId++, b).also { work[it.id] = it }
-            used += t.id; t.miss = 0
+        for ((b, cls) in boxes) {
+            var best: PersonTrack? = null; var bi = 0.2f
+            for (t in work.values) if (t.id !in used && t.cls == cls) { val v = iou(t.rect, b); if (v > bi) { bi = v; best = t } }
+            val t = best ?: PersonTrack(nextId++, b, cls).also { work[it.id] = it }
+            used += t.id; t.miss = 0; t.hits++
             t.rect = if (best != null) RectF(0.5f * t.rect.left + 0.5f * b.left, 0.5f * t.rect.top + 0.5f * b.top, 0.5f * t.rect.right + 0.5f * b.right, 0.5f * t.rect.bottom + 0.5f * b.bottom) else b
             // 人物框高 → 距離（假設身高 1.65 m；坐著或被切到時會偏遠，只用於過濾不合理配對）
-            val dep = if (fView > 0) fView * 1.65 / b.height() else 0.0
+            val dep = if (fView > 0) fView * (if (cls == "person") 1.65 else 1.5) / b.height() else 0.0
             t.depth = if (t.depth == 0.0) dep else 0.7 * t.depth + 0.3 * dep
             t.hist.addLast(now to (b.centerY() / b.height()).toDouble())   // 用原始框（未平滑）保留步態訊號
             while (t.hist.isNotEmpty() && now - t.hist.first().first > 6000) t.hist.removeFirst()

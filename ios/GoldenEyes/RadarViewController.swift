@@ -24,7 +24,7 @@ final class RadarViewController: UIViewController, ARSessionDelegate {
     private var myEid: UInt32 = 0
     private var syncError: String?
     private var hasLidar = false
-    private var serverVersion = 
+    private var serverVersion = ""
 
     // 介面
     private let overlay = UIView()

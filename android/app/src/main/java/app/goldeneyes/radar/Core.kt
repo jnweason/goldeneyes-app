@@ -12,7 +12,7 @@ import kotlin.math.*
 
 object Config {
     const val DEFAULT_SERVER = "https://website-22e28b34.rqo.esx.mybluehost.me/goldeneyes/"
-    const val VERSION = "1.1.0"
+    const val VERSION = "1.2.0"
     private lateinit var ctx: Context
     fun init(c: Context) { ctx = c.applicationContext }
     private val sp get() = ctx.getSharedPreferences("ge", Context.MODE_PRIVATE)
@@ -61,6 +61,14 @@ data class Entity(
     val bleEid: Int?, val motion: DoubleArray?, val motionT: Double?, val floorLabel: String?, val raw: JSONObject,
 ) {
     val movable get() = kind == "person" || kind == "vehicle" || kind == "device"
+    val isFriend get() = raw.optInt("friend", 0) == 1
+    /** 標籤第二行的訊息 */
+    val bubbleMessage: String get() = when (kind) {
+        "merchant" -> text.ifEmpty { if (raw.has("rating") && !raw.isNull("rating")) "★${raw.optDouble("rating")}（${raw.optInt("reviews")}）" else "店家" }
+        "building" -> "${raw.optInt("people")} 人在內" + (if (raw.optInt("sos") > 0) " · ⚠ 求救" else "")
+        "sos" -> text.ifEmpty { "求救中" }
+        else -> (floorLabel?.let { "$it · " } ?: "") + text
+    }
     companion object {
         fun parse(o: JSONObject): Entity? {
             if (!o.has("id") || !o.has("lat")) return null
