@@ -1,0 +1,116 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+<meta name="theme-color" content="#15120d">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="黃金瞳">
+<title>黃金瞳 GoldenEyes</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon-192.png">
+<link rel="apple-touch-icon" href="icon-180.png">
+<link rel="stylesheet" href="style.css?v=130">
+</head>
+<body>
+<!-- 登入 / 註冊 -->
+<section id="auth" class="screen">
+  <div class="auth-in">
+    <img src="icon-192.png" alt="" class="logo">
+    <h1><b>黃金瞳</b></h1>
+    <p class="mute">AR 實境交友・車友・店家評論　測試版</p>
+    <div class="tabs"><button data-auth="login" class="on">登入</button><button data-auth="register">註冊</button></div>
+    <form id="fLogin">
+      <label>Email<input name="email" type="email" autocomplete="username" required></label>
+      <label>密碼<input name="password" type="password" autocomplete="current-password" required minlength="8"></label>
+      <button class="btn p wide">登入</button>
+    </form>
+    <form id="fReg" hidden>
+      <label>Email<input name="email" type="email" autocomplete="username" required></label>
+      <label>密碼（至少 8 字元）<input name="password" type="password" autocomplete="new-password" required minlength="8"></label>
+      <label>暱稱<input name="nickname" maxlength="20" required></label>
+      <label>出生日期（須年滿 18 歲）<input name="birth_date" type="date" required></label>
+      <label class="chk"><input type="checkbox" required> 我已閱讀並同意：位置資訊僅在我開啟雷達且不在屏蔽區時對附近用戶公開</label>
+      <button class="btn p wide">建立帳號</button>
+    </form>
+    <p class="err" id="authErr"></p>
+  </div>
+</section>
+
+<!-- 權限啟動 -->
+<section id="start" class="screen" hidden>
+  <div class="auth-in">
+    <img src="icon-192.png" alt="" class="logo">
+    <h2>開始實境探索</h2>
+    <p>黃金瞳需要使用：</p>
+    <ul class="perm">
+      <li><b>相機</b>：顯示實境畫面（影像只在手機上處理，不會上傳）</li>
+      <li><b>位置</b>：找到附近開放的人、車與店家</li>
+      <li><b>動作與方向</b>：判斷手機面向的方位</li>
+    </ul>
+    <button class="btn p wide" id="btnStart">允許並開始</button>
+    <button class="btn wide" id="btnStartSim">桌機測試（模擬位置、無相機）</button>
+    <p class="err" id="startErr"></p>
+  </div>
+</section>
+
+<!-- AR 主畫面 -->
+<section id="ar" class="screen" hidden>
+  <video id="vid" playsinline muted autoplay></video>
+  <div id="nocam" hidden>沒有相機畫面<br><small>已改用示意背景，氣泡仍依 GPS 與方向顯示</small></div>
+  <canvas id="cv"></canvas>
+  <div id="bubbles"></div>
+  <div id="edges"></div>
+  <div id="near" hidden></div>
+
+  <div class="hud">
+    <button class="pill" id="pVis">雷達</button>
+    <button class="pill on" data-f="all">全部</button>
+    <button class="pill" data-f="person">人物</button>
+    <button class="pill" data-f="vehicle">車輛</button>
+    <button class="pill" data-f="merchant">店家</button>
+  </div>
+  <div class="status" id="status"></div>
+  <div class="notice" id="notice" hidden></div>
+  <button class="upd" id="upd" hidden></button>
+  <button class="sosbtn" id="sosBtn" aria-label="緊急求救，按住 3 秒">SOS</button>
+
+  <div class="side">
+    <button id="bFlip" aria-label="切換前後鏡頭">後鏡</button>
+    <button data-z="1" class="on">1×</button>
+    <button data-z="2">2×</button>
+    <button data-z="4">4×</button>
+    <button id="bFreeze" aria-label="凍結氣泡位置">凍結</button>
+  </div>
+
+  <nav class="nav">
+    <button data-nav="radar" class="on"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="4"/><path d="M12 12l6-6"/></svg>雷達</button>
+    <button data-nav="chats"><svg viewBox="0 0 24 24"><path d="M4 5h16v11H9l-5 4z"/></svg>訊息<i class="dot" id="badge" hidden></i></button>
+    <button data-nav="shops"><svg viewBox="0 0 24 24"><path d="M4 9l2-5h12l2 5M4 9h16v11H4zM9 20v-6h6v6"/></svg>店家</button>
+    <button data-nav="rescue" class="rescue"><svg viewBox="0 0 24 24"><path d="M12 3l9 16H3z"/><path d="M12 10v4M12 17v.5"/></svg>救援<i class="dot" id="rbadge" hidden></i></button>
+    <button data-nav="me"><svg viewBox="0 0 24 24"><circle cx="12" cy="8" r="4"/><path d="M4 21c1-5 15-5 16 0"/></svg>我的</button>
+  </nav>
+
+  <div class="sheet" id="sheet" role="dialog" aria-modal="true"><div class="grab"></div><div id="sheetBody"></div></div>
+</section>
+<!-- 信標模式 -->
+<section id="beacon" hidden>
+  <div class="b-in">
+    <canvas id="bcv"></canvas>
+    <div id="bname"></div>
+    <div id="binfo">產生定位碼中…</div>
+    <p class="b-tip">請把螢幕朝向對方的鏡頭，並將螢幕亮度調到最高。對方開啟黃金瞳雷達對準這個碼，就能精準辨識是你。</p>
+    <div class="row"><button class="btn" id="bsonic">聲波信標</button><button class="btn p" id="bclose">結束信標模式</button></div>
+  </div>
+</section>
+<!-- 求救畫面 -->
+<section id="sosov" hidden><div id="sosbody"></div></section>
+<div id="strobe" hidden></div>
+<div class="toast" id="toast" role="status"></div>
+<script src="gecode.js?v=130"></script>
+<script src="sonic.js?v=130"></script>
+<script src="app.js?v=130"></script>
+</body>
+</html>

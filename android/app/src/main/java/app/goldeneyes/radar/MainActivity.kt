@@ -54,6 +54,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var sosBtn: SosHoldButton
     private var serverVersion = ""
     private var fastSync = false
+    private val push by lazy { PushClient(lifecycleScope) }
+    private var syncAgain = false
 
     private lateinit var location: LocationSvc
     private lateinit var orient: OrientationSvc
@@ -114,17 +116,19 @@ class MainActivity : AppCompatActivity() {
         if (has(Manifest.permission.CAMERA)) startCamera()
         loops = lifecycleScope.launch {
             launch { while (isActive) { tick(); delay(33) } }
-            // 附近 100 m 內有人時每 1 秒同步，否則每 2 秒
-            launch { while (isActive) { doSync(); delay(if (fastSync) 1000 else 2000) } }
+            // 即時推播連線中：有人移動時立刻同步，定時同步放慢為 3 秒（備援）；沒有推播：附近有人每 1 秒，否則 2 秒
+            launch { while (isActive) { doSync(); delay(if (push.connected) 3000 else if (fastSync) 1000 else 2000) } }
             launch { while (isActive) { delay(1000); evaluateGait() } }
             launch { loadMe(); while (isActive) { refreshEid(); delay(240_000) } }
         }
         if (Config.sosActive) SosService.start(this)
+        push.onPoke = { if (syncing) syncAgain = true else lifecycleScope.launch { doSync() } }
+        push.start()
     }
     private fun stopAll() {
         if (!started) return
         started = false
-        loops?.cancel(); location.stop(); orient.stop(); motion.stop(); uwb.stopAll()
+        loops?.cancel(); push.stop(); location.stop(); orient.stop(); motion.stop(); uwb.stopAll()
         if (!Config.sosActive) ble.stop()
         try { ProcessCameraProvider.getInstance(this).get().unbindAll() } catch (_: Exception) {}
     }
@@ -183,7 +187,10 @@ class MainActivity : AppCompatActivity() {
             updateNotice(d); updateVisButton()
         } catch (e: ApiException) { if (e.unauthorized) logout() else syncError = e.message }
         catch (e: Exception) { syncError = "網路連線失敗" }
-        finally { syncing = false }
+        finally {
+            syncing = false
+            if (syncAgain) { syncAgain = false; lifecycleScope.launch { doSync() } }
+        }
     }
     private fun evaluateGait() {
         ble.prune()
@@ -214,6 +221,7 @@ class MainActivity : AppCompatActivity() {
         det?.error?.let { st += it }
         uwb.lastError?.let { st += it }
         NetStats.avg?.let { st += "伺服器 ${it.roundToInt()} ms" }
+        if (push.connected) st += "⚡即時"
         if (!Config.showNearby) st += "附近清單已隱藏"
         syncError?.let { st += "同步失敗：$it" }
         val s = st.joinToString(" · ")
@@ -402,6 +410,7 @@ class MainActivity : AppCompatActivity() {
             peers.put(row(if (r != null) true else if (b != null) null else false, "${e.name}：目前以「${fusion.lastMethod[e.id] ?: "附近列"}」顯示",
                 "平台 ${e.platform} · GPS 距離 ${gd}m · 藍牙 ${b?.let { "%.1fm".format(it.dist) } ?: "未偵測"} · UWB $u"))
         }
+        rows.put(row(if (push.connected) true else if (push.unavailable) null else false, if (push.connected) "即時推播：已連線（有人移動會立即更新）" else if (push.unavailable) "即時推播：這台伺服器不支援（共享主機），改用每 1–2 秒同步" else "即時推播：連線中…"))
         return JSONObject().put("rows", rows).put("peers", peers).put("net", NetStats.json()).put("app_ver", Config.VERSION)
     }
 }

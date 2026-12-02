@@ -1,0 +1,48 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>列印黃金瞳定位碼</title>
+<style>
+body{margin:0;font-family:"PingFang TC","Noto Sans TC","Microsoft JhengHei",sans-serif;color:#111;background:#f3efe6}
+.bar{position:sticky;top:0;background:#1d1a14;color:#fff;padding:10px 14px;display:flex;gap:10px;flex-wrap:wrap;align-items:center;z-index:2}
+.bar select,.bar button{font:16px inherit;min-height:40px;border-radius:10px;border:0;padding:0 12px}
+.bar button{background:#c9971c;font-weight:700}
+.tip{font-size:13px;color:#ddd;flex-basis:100%}
+.sheet{display:flex;flex-wrap:wrap;gap:8mm;padding:10mm;justify-content:center}
+.tag{background:#fff;border:1px dashed #bbb;padding:5mm;text-align:center;break-inside:avoid;page-break-inside:avoid}
+.tag svg{display:block;margin:0 auto}
+.lb{font-weight:900;margin-top:3mm;font-size:16px}.id{font-size:11px;color:#555;margin-top:1mm}
+.brand{font-size:10px;color:#777;margin-top:1mm}
+@media screen{.tag svg{width:min(70vw,320px)!important;height:auto!important}}
+@media print{.bar{display:none}body{background:#fff}.sheet{padding:0}.tag{border-color:#ddd}}
+</style>
+</head>
+<body>
+<div class="bar">
+  <b>黃金瞳定位碼</b>
+  <label>尺寸 <select id="sz"><option value="5">5 公分（裝置背面）</option><option value="10">10 公分</option><option value="15" selected>15 公分（建議：樓層、門牌、車貼）</option><option value="20">20 公分（大門、遠距）</option></select></label>
+  <button onclick="print()">列印</button>
+  <span class="tip">尺寸越大越遠也能掃到：15 公分約 3 公尺內、20 公分約 4 公尺內；鏡頭放大 2× 距離約加倍。請勿縮放列印、勿遮住白邊。貼在光線充足、平整的位置。</span>
+</div>
+<div class="sheet" id="sheet"></div>
+<script src="gecode.js?v=130"></script>
+<script>
+{
+  let list = [];
+  try { list = JSON.parse(decodeURIComponent(location.hash.slice(1))); } catch { list = []; }
+  const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  const render = () => {
+    const cm = +document.getElementById('sz').value;
+    document.getElementById('sheet').innerHTML = list.length ? list.map(([code, label]) => {
+      const svg = GECode.toSVG(+code, { quiet: 2, size: 100 }).replace('width="100" height="100"', `width="${cm * 12 / 8}cm" height="${cm * 12 / 8}cm"`);
+      return `<div class="tag">${svg}<div class="lb">${esc(label)}</div><div class="id">#${String(code).padStart(8, '0')}</div><div class="brand">黃金瞳 GoldenEyes 定位碼 · 請用黃金瞳 App 掃描</div></div>`;
+    }).join('') : '<p>沒有要列印的定位碼。</p>';
+  };
+  document.getElementById('sz').onchange = render;
+  render();
+}
+</script>
+</body>
+</html>

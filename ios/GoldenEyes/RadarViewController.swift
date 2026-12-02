@@ -12,6 +12,8 @@ final class RadarViewController: UIViewController, ARSessionDelegate {
     private let uwb = UWBManager()
     private let detector = PersonDetector()
     private let fusion = FusionEngine()
+    private let push = PushClient()
+    private var syncAgain = false
     let sos = SOSService.shared
 
     // 狀態
@@ -73,11 +75,18 @@ final class RadarViewController: UIViewController, ARSessionDelegate {
         runAR()
         link = CADisplayLink(target: self, selector: #selector(tick)); link?.preferredFramesPerSecond = 30
         link?.add(to: .main, forMode: .common)
-        // 附近 100 m 內有人時每 1 秒同步，否則每 2 秒
+        // 即時推播連線中：有人移動時伺服器會叫醒 App 立刻同步，定時同步放慢為 3 秒（備援）
+        // 沒有推播時：附近 100 m 內有人每 1 秒同步，否則每 2 秒
         syncTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
             guard let s = self else { return }
-            if s.fastSync || Date().timeIntervalSince(s.lastSyncAt) > 1.9 { s.doSync() }
+            let gap: TimeInterval = s.push.connected ? 2.9 : (s.fastSync ? 0.9 : 1.9)
+            if Date().timeIntervalSince(s.lastSyncAt) > gap { s.doSync() }
         }
+        push.onPoke = { [weak self] _ in
+            guard let s = self else { return }
+            if s.syncing { s.syncAgain = true } else { s.doSync() }
+        }
+        push.start()
         gaitTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in self?.evaluateGait() }
         codeTimer = Timer.scheduledTimer(withTimeInterval: 240, repeats: true) { [weak self] _ in self?.refreshEid() }
         doSync(); refreshEid()
@@ -87,7 +96,7 @@ final class RadarViewController: UIViewController, ARSessionDelegate {
         super.viewWillDisappear(animated)
         if presentedViewController == nil { stopLoops() }
     }
-    private func stopLoops() { link?.invalidate(); syncTimer?.invalidate(); gaitTimer?.invalidate(); codeTimer?.invalidate() }
+    private func stopLoops() { link?.invalidate(); syncTimer?.invalidate(); gaitTimer?.invalidate(); codeTimer?.invalidate(); push.stop() }
 
     private func runAR() {
         guard ARWorldTrackingConfiguration.isSupported else { toast("此裝置不支援 AR，氣泡將以方位顯示"); return }
@@ -117,7 +126,10 @@ final class RadarViewController: UIViewController, ARSessionDelegate {
         if let m = motion.encoded { body["motion"] = m; body["motion_t"] = Int(motion.lastT + fusion.serverOffsetMs) }
         let sentAt = Date().timeIntervalSince1970 * 1000
         Task { @MainActor in
-            defer { self.syncing = false }
+            defer {
+                self.syncing = false
+                if self.syncAgain { self.syncAgain = false; self.doSync() }
+            }
             do {
                 let d = try await API.shared.call("sync", body) as? [String: Any] ?? [:]
                 let now = Date().timeIntervalSince1970 * 1000
@@ -175,6 +187,7 @@ final class RadarViewController: UIViewController, ARSessionDelegate {
         st.append("人 \(detector.lastCount.person) · 車 \(detector.lastCount.vehicle)")
         if hasLidar { st.append("LiDAR") }
         if let ms = NetStats.shared.avg { st.append("伺服器 \(Int(ms)) ms") }
+        if push.connected { st.append("⚡即時") }
         if !showNearby { st.append("附近清單已隱藏") }
         if let e = syncError { st.append("同步失敗：\(e)") }
         statusLbl.text = st.joined(separator: " · ")
@@ -363,6 +376,7 @@ final class RadarViewController: UIViewController, ARSessionDelegate {
             peers.append(row(u.0 == true ? true : (bleS != nil ? nil : false), "\(e.name)：目前以「\(m)」顯示",
                              "平台 \(e.platform) · GPS 距離 \(gd < 0 ? "?" : String(Int(gd)))m · 藍牙 \(bleS.map { String(format: "%.1fm", $0.dist) } ?? "未偵測") · UWB \(u.1)"))
         }
+        rows.append(row(push.connected ? true : (push.unavailable ? nil : false), push.connected ? "即時推播：已連線（有人移動會立即更新）" : push.unavailable ? "即時推播：這台伺服器不支援（共享主機），改用每 1–2 秒同步" : "即時推播：連線中…", ""))
         return ["rows": rows, "peers": peers, "net": NetStats.shared.dict, "app_ver": Config.version]
     }
 

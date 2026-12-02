@@ -9,8 +9,8 @@ android {
         applicationId = "app.goldeneyes.radar"
         minSdk = 26
         targetSdk = 34
-        versionCode = 5
-        versionName = "1.2.2"
+        versionCode = 6
+        versionName = "1.3.0"
     }
     buildTypes {
         release { isMinifyEnabled = false; signingConfig = signingConfigs.getByName("debug") }
@@ -31,4 +31,5 @@ dependencies {
     implementation("androidx.camera:camera-view:$camerax")
     implementation("androidx.core.uwb:uwb:1.0.0-alpha08")
     implementation("com.google.mediapipe:tasks-vision:0.10.14")
+    implementation("com.squareup.okhttp3:okhttp:4.12.0")
 }

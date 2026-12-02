@@ -1,0 +1,46 @@
+name: VPS install test
+on:
+  push:
+    paths: ["server/**", "web/**", ".github/workflows/server-test.yml"]
+  workflow_dispatch:
+jobs:
+  install:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: 在全新 Ubuntu 24.04 上執行安裝腳本
+        run: |
+          sudo systemctl stop mysql 2>/dev/null || true
+          sudo apt-get remove -y --purge mysql-server mysql-client mysql-common 'mysql-server-*' 'mysql-client-*' >/dev/null 2>&1 || true
+          sudo rm -rf /etc/mysql /var/lib/mysql
+          sudo GE_DOMAIN=ci-test.invalid bash server/install.sh 2>&1 | tee install.log
+      - name: 驗證 API、資料庫、推播與 WebSocket
+        run: |
+          set -e
+          H='Host: ci-test.invalid'
+          api() { curl -fsS -X POST -H "$H" -H 'Content-Type: application/json' ${3:+-H "X-Token: $3"} -d "$2" "http://127.0.0.1/goldeneyes/api/?a=$1"; }
+          api ping '{}'; echo
+          A=$(api register '{"email":"a@x.com","password":"12345678","nickname":"A","birth_date":"1990-01-01"}' | python3 -c "import json,sys;print(json.load(sys.stdin)['data']['token'])")
+          B=$(api register '{"email":"b@x.com","password":"12345678","nickname":"B","birth_date":"1990-01-01"}' | python3 -c "import json,sys;print(json.load(sys.stdin)['data']['token'])")
+          api update_profile '{"is_visible":1}' $A >/dev/null; api update_profile '{"is_visible":1}' $B >/dev/null
+          api sync '{"lat":25.03,"lon":121.56,"acc":5}' $A | head -c 300; echo
+          T=$(api ws_ticket '{}' $A | python3 -c "import json,sys;print(json.load(sys.stdin)['data']['ticket'])")
+          cat > ws.js <<'JS'
+          const http=require('http');const t=process.argv[2];
+          const r=http.request({host:'127.0.0.1',port:80,path:'/goldeneyes/ws?ticket='+t,headers:{Host:'ci-test.invalid',Connection:'Upgrade',Upgrade:'websocket','Sec-WebSocket-Version':'13','Sec-WebSocket-Key':'dGhlIHNhbXBsZSBub25jZQ=='}});
+          r.on('upgrade',(res,s)=>{console.log('WebSocket 已連線');let got='';s.on('data',d=>{got+=d.toString('latin1');if(got.includes('poke')){console.log('收到叫醒 ✓');process.exit(0)}});
+            setTimeout(()=>require('child_process').exec(process.argv[3]),500);setTimeout(()=>{console.log('逾時，收到：',got);process.exit(1)},5000)});
+          r.on('response',res=>{console.log('升級失敗',res.statusCode);process.exit(1)});r.end();
+          JS
+          node ws.js "$T" "curl -fsS -X POST -H '$H' -H 'Content-Type: application/json' -H 'X-Token: $B' -d '{\"lat\":25.0301,\"lon\":121.56,\"acc\":5}' 'http://127.0.0.1/goldeneyes/api/?a=sync'"
+          curl -fsS http://127.0.0.1:8090/status; echo
+          curl -fsS -o /dev/null -w "靜態檔 %{http_code} %{content_type}\n" -H "$H" http://127.0.0.1/goldeneyes/vendor/mediapipe/vision_bundle.mjs
+          curl -s -o /dev/null -w "設定檔保護 %{http_code}\n" -H "$H" http://127.0.0.1/goldeneyes/api/config.php
+          sudo /etc/cron.daily/goldeneyes-backup && ls -la /var/backups/goldeneyes
+          sudo ge-update
+      - name: 失敗時輸出記錄
+        if: failure()
+        run: |
+          tail -60 install.log | while IFS= read -r l; do echo "::warning::${l//%/%25}"; done
+          sudo tail -20 /var/log/nginx/error.log | while IFS= read -r l; do echo "::error::${l//%/%25}"; done
+          sudo journalctl -u ge-push --no-pager | tail -20 | while IFS= read -r l; do echo "::error::${l//%/%25}"; done

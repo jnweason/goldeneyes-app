@@ -1,0 +1,11 @@
+# 禁止直接以網址讀取設定與函式庫
+<FilesMatch "^(config|lib|schema)\.php$">
+  <IfModule mod_authz_core.c>
+    Require all denied
+  </IfModule>
+  <IfModule !mod_authz_core.c>
+    Order allow,deny
+    Deny from all
+  </IfModule>
+</FilesMatch>
+Options -Indexes

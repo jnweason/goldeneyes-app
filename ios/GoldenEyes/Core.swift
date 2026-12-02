@@ -6,7 +6,7 @@ import simd
 // MARK: - 設定
 enum Config {
     /// 預設伺服器（可在 App 內「伺服器設定」修改）
-    static let defaultServer = "https://website-22e28b34.rqo.esx.mybluehost.me/goldeneyes/"
+    static let defaultServer = "https://103-17-9-230.sslip.io/goldeneyes/"
     static var server: String {
         get { UserDefaults.standard.string(forKey: "ge.server") ?? defaultServer }
         set { UserDefaults.standard.set(newValue.hasSuffix("/") ? newValue : newValue + "/", forKey: "ge.server") }
@@ -15,7 +15,7 @@ enum Config {
         get { UserDefaults.standard.string(forKey: "ge.token") }
         set { UserDefaults.standard.set(newValue, forKey: "ge.token") }
     }
-    static let version = "1.2.2"
+    static let version = "1.3.0"
 }
 
 // MARK: - 伺服器回應時間統計（最近 20 次同步）

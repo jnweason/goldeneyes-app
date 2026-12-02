@@ -12,3 +12,4 @@ ios/GoldenEyes/*.tflite
 ios/Pods/
 ios/GoldenEyes.xcworkspace/
 ios/Podfile.lock
+web/goldeneyes/api/config.php
