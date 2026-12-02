@@ -24,6 +24,7 @@ class WebPanelActivity : AppCompatActivity() {
         web = WebView(this)
         web.settings.javaScriptEnabled = true
         web.settings.domStorageEnabled = true
+        web.settings.cacheMode = android.webkit.WebSettings.LOAD_DEFAULT   // 靜態檔案使用快取（伺服器已設定 30 天）
         web.settings.mediaPlaybackRequiresUserGesture = false
         web.settings.setSupportMultipleWindows(true)
         web.setBackgroundColor(0xFFFAF7F0.toInt())
@@ -74,6 +75,7 @@ class WebPanelActivity : AppCompatActivity() {
                     "login" -> { m.optString("token").takeIf { it.isNotEmpty() }?.let { Config.token = it }; finish() }
                     "logout" -> { Config.token = null; Config.sosActive = false; SosService.stop(this@WebPanelActivity); finish() }
                     "sos" -> if (m.optBoolean("active")) SosService.start(this@WebPanelActivity) else SosService.stop(this@WebPanelActivity)
+                    "show_nearby" -> Config.showNearby = m.optBoolean("on")
                     "sos_details" -> m.optJSONObject("details")?.let { Config.sosDetails = it.toString() }
                 }
             }

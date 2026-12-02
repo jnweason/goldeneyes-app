@@ -28,6 +28,9 @@ object Config {
     var showBoxes: Boolean
         get() = sp.getBoolean("boxes", false)
         set(v) { sp.edit().putBoolean("boxes", v).apply() }
+    var showNearby: Boolean
+        get() = sp.getBoolean("showNearby", false)
+        set(v) { sp.edit().putBoolean("showNearby", v).apply() }
     var sosActive: Boolean
         get() = sp.getBoolean("sos", false)
         set(v) { sp.edit().putBoolean("sos", v).apply() }

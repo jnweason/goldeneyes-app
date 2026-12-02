@@ -10,6 +10,7 @@ final class BubbleView: UIView {
     private var entity: Entity?
     private let dot = UIView(), title = UILabel(), msg = UILabel(), dbg = UILabel()
     private var key = ""
+    private var cachedSize = CGSize.zero
     static let tiffany = UIColor(red: 0.04, green: 0.73, blue: 0.71, alpha: 1)
     static let friendYellow = UIColor(red: 1.0, green: 0.83, blue: 0.0, alpha: 1)
     static let sosRed = UIColor(red: 1.0, green: 0.23, blue: 0.19, alpha: 1)
@@ -52,6 +53,9 @@ final class BubbleView: UIView {
         entity = e
         let m = e.bubbleMessage
         let k = "\(e.id)|\(e.name)|\(m)|\(e.isFriend)|\(showDebug ? method.rawValue + String(Int(distance)) : "")"
+        if k == key, cachedSize != .zero {
+            updateBlink(e); return cachedSize
+        }
         if k != key {
             key = k
             let c = BubbleView.dotColor(e)
@@ -62,6 +66,11 @@ final class BubbleView: UIView {
             accessibilityLabel = "\(e.name)，\(m)，約 \(Int(distance.rounded())) 公尺"
             setNeedsLayout()
         }
+        updateBlink(e)
+        cachedSize = measure()
+        return cachedSize
+    }
+    private func updateBlink(_ e: Entity) {
         // 閃爍（離開畫面或回到前景後動畫可能被移除，每次確認）
         let blink = e.isFriend || e.kind == "sos"
         if blink && dot.layer.animation(forKey: "blink") == nil {
@@ -70,7 +79,6 @@ final class BubbleView: UIView {
             a.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut); a.isRemovedOnCompletion = false
             dot.layer.add(a, forKey: "blink")
         } else if !blink { dot.layer.removeAnimation(forKey: "blink") }
-        return measure()
     }
     private func measure() -> CGSize {
         let t = title.sizeThatFits(CGSize(width: 400, height: 40)), mm = msg.text == nil ? .zero : msg.sizeThatFits(CGSize(width: 280, height: 30))
@@ -183,6 +191,8 @@ final class WebPanelController: UIViewController, WKScriptMessageHandler, WKNavi
     var onSOS: ((Bool, [String: Any]) -> Void)?
     var onLogin: ((String) -> Void)?
     var onRefresh: (() -> Void)?
+    var onShowNearby: ((Bool) -> Void)?
+    private var shared: Bool { panel != "auth" }
 
     init(panel: String, data: [String: Any] = [:], location: CLLocation? = nil, heading: Double? = nil) {
         self.panel = panel; self.data = data; self.loc = location; self.heading = heading
@@ -193,6 +203,16 @@ final class WebPanelController: UIViewController, WKScriptMessageHandler, WKNavi
     override func viewDidLoad() {
         super.viewDidLoad()
         view.backgroundColor = UIColor(red: 0.98, green: 0.97, blue: 0.94, alpha: 1)
+        if shared {
+            // 共用預載的網頁：不必每次重新下載，點按後立即開啟
+            let pw = PanelWeb.shared
+            pw.host = self
+            web = pw.web
+            web.frame = view.bounds; web.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+            view.addSubview(web)
+            pw.open(panel: panel, data: data, loc: loc)
+            return
+        }
         let cfg = WKWebViewConfiguration()
         cfg.allowsInlineMediaPlayback = true
         cfg.mediaTypesRequiringUserActionForPlayback = []
@@ -212,8 +232,17 @@ final class WebPanelController: UIViewController, WKScriptMessageHandler, WKNavi
         isModalInPresentation = panel == "auth"
     }
 
+    override func viewDidDisappear(_ animated: Bool) {
+        super.viewDidDisappear(animated)
+        if shared, PanelWeb.shared.host === self { PanelWeb.shared.hide() }
+    }
+
     func userContentController(_ c: WKUserContentController, didReceive message: WKScriptMessage) {
-        guard let m = message.body as? [String: Any], let type = m["type"] as? String else { return }
+        guard let m = message.body as? [String: Any] else { return }
+        handle(m)
+    }
+    func handle(_ m: [String: Any]) {
+        guard let type = m["type"] as? String else { return }
         switch type {
         case "close": dismiss(animated: true)
         case "login":
@@ -222,6 +251,7 @@ final class WebPanelController: UIViewController, WKScriptMessageHandler, WKNavi
         case "sos": onSOS?((m["active"] as? Bool) ?? false, [:])
         case "sos_details": if let d = m["details"] as? [String: Any] { SOSService.shared.details = d }
         case "friend", "refresh": onRefresh?()
+        case "show_nearby": onShowNearby?((m["on"] as? Bool) ?? false)
         default: break
         }
     }
@@ -240,6 +270,80 @@ final class WebPanelController: UIViewController, WKScriptMessageHandler, WKNavi
         decisionHandler(.grant)
     }
 }
+/// 預載、共用的面板網頁：App 啟動時載入一次，之後每個按鈕只呼叫 GE_open（毫秒級）
+final class PanelWeb: NSObject, WKScriptMessageHandler, WKNavigationDelegate, WKUIDelegate {
+    static let shared = PanelWeb()
+    let web: WKWebView
+    weak var host: WebPanelController?
+    private(set) var ready = false
+    private var loadedKey = ""
+    private var pending: String?
+    private var loading = false
+
+    override init() {
+        let cfg = WKWebViewConfiguration()
+        cfg.allowsInlineMediaPlayback = true
+        cfg.mediaTypesRequiringUserActionForPlayback = []
+        cfg.websiteDataStore = .default()
+        web = WKWebView(frame: CGRect(x: 0, y: 0, width: 390, height: 844), configuration: cfg)
+        super.init()
+        cfg.userContentController.add(WeakHandler(self), name: "ge")
+        web.navigationDelegate = self; web.uiDelegate = self
+        web.isOpaque = false; web.backgroundColor = UIColor(red: 0.98, green: 0.97, blue: 0.94, alpha: 1)
+        web.scrollView.contentInsetAdjustmentBehavior = .never
+    }
+    /// 啟動或登入後呼叫：在背景先把網頁載好
+    func prepare() {
+        guard let t = Config.token else { return }
+        let key = Config.server + "|" + t
+        if key == loadedKey && (ready || loading) { return }
+        loadedKey = key; ready = false; loading = true
+        if let url = URL(string: Config.server + "index.html?embed=1&native=ios#p=none&t=" + t) {
+            web.load(URLRequest(url: url, cachePolicy: .useProtocolCachePolicy, timeoutInterval: 20))
+        }
+    }
+    func reset() { loadedKey = ""; ready = false; loading = false; pending = nil; web.loadHTMLString("", baseURL: nil) }
+
+    private func js(_ v: Any) -> String {
+        guard JSONSerialization.isValidJSONObject(["v": v]), let d = try? JSONSerialization.data(withJSONObject: ["v": v]), let s = String(data: d, encoding: .utf8) else { return "null" }
+        return "(" + s + ").v"
+    }
+    func open(panel: String, data: [String: Any], loc: CLLocation?) {
+        var code = ""
+        if let l = loc { code += "GE_setPos(\(l.coordinate.latitude),\(l.coordinate.longitude),\(Int(l.horizontalAccuracy)),\(l.altitude),\(Int(max(0, l.verticalAccuracy))));" }
+        code += "GE_open(\(js(panel)),\(js(data)));"
+        if ready { web.evaluateJavaScript(code, completionHandler: nil) }
+        else { pending = code; if !loading { loadedKey = ""; prepare() } }
+    }
+    func hide() { if ready { web.evaluateJavaScript("window.GE_hide && GE_hide()", completionHandler: nil) } }
+
+    func userContentController(_ c: WKUserContentController, didReceive message: WKScriptMessage) {
+        guard let m = message.body as? [String: Any] else { return }
+        if (m["type"] as? String) == "ready" {
+            ready = true; loading = false
+            if let p = pending { pending = nil; web.evaluateJavaScript(p, completionHandler: nil) }
+            return
+        }
+        host?.handle(m)
+    }
+    func webView(_ w: WKWebView, didFail n: WKNavigation!, withError e: Error) { loading = false; loadedKey = "" }
+    func webView(_ w: WKWebView, didFailProvisionalNavigation n: WKNavigation!, withError e: Error) { loading = false; loadedKey = "" }
+    func webViewWebContentProcessDidTerminate(_ w: WKWebView) { ready = false; loading = false; loadedKey = ""; prepare() }
+    func webView(_ w: WKWebView, decidePolicyFor a: WKNavigationAction, decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+        if let u = a.request.url, let s = u.scheme, !["http", "https", "about", "data", "blob"].contains(s) {
+            UIApplication.shared.open(u); decisionHandler(.cancel); return
+        }
+        decisionHandler(.allow)
+    }
+    func webView(_ w: WKWebView, createWebViewWith c: WKWebViewConfiguration, for a: WKNavigationAction, windowFeatures f: WKWindowFeatures) -> WKWebView? {
+        if let u = a.request.url { UIApplication.shared.open(u) }
+        return nil
+    }
+    func webView(_ w: WKWebView, requestMediaCapturePermissionFor origin: WKSecurityOrigin, initiatedByFrame frame: WKFrameInfo, type: WKMediaCaptureType, decisionHandler: @escaping (WKPermissionDecision) -> Void) {
+        decisionHandler(.grant)
+    }
+}
+
 /// 避免 WKUserContentController 強參考造成記憶體洩漏
 final class WeakHandler: NSObject, WKScriptMessageHandler {
     weak var target: WKScriptMessageHandler?
@@ -316,6 +420,7 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
     }
     func logout() {
         Config.token = nil
+        PanelWeb.shared.reset()
         window?.rootViewController?.dismiss(animated: false)
         showRoot()
     }

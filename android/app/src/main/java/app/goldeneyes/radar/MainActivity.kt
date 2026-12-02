@@ -195,7 +195,8 @@ class MainActivity : AppCompatActivity() {
         det?.viewW = w; det?.viewH = h; det?.ensureFocal()
         val f = det?.fView?.takeIf { it > 0 } ?: (w / 2.0 / Math.tan(Math.toRadians(32.5)))
         val tracks = det?.tracks ?: emptyMap()
-        val (places, near, edges) = fusion.place(AppState.entities, w, h, f, orient.rot, tracks, uwb.readings, ble.sightings, location.location, Config.flipAzimuth)
+        val shown = if (Config.showNearby) AppState.entities else AppState.entities.filter { it.kind == "sos" }
+        val (places, near, edges) = fusion.place(shown, w, h, f, orient.rot, tracks, uwb.readings, ble.sightings, location.location, Config.flipAzimuth)
         overlay.debug = Config.showBoxes
         overlay.update(places, if (Config.showBoxes) tracks.values.map { RectF(it.rect) to it.cls } else emptyList())
         renderNear(near); renderEdges(edges)
@@ -207,6 +208,7 @@ class MainActivity : AppCompatActivity() {
         st += "人 ${det?.lastPersons ?: 0} · 車 ${det?.lastVehicles ?: 0}"
         det?.error?.let { st += it }
         uwb.lastError?.let { st += it }
+        if (!Config.showNearby) st += "附近已隱藏（我的 → 顯示附近）"
         syncError?.let { st += "同步失敗：$it" }
         val s = st.joinToString(" · ")
         if (statusLbl.text != s) statusLbl.text = s
@@ -215,7 +217,7 @@ class MainActivity : AppCompatActivity() {
 
     private var nearKey = ""
     private fun renderNear(list: List<NearItem>) {
-        val key = list.joinToString(",") { "${it.entity.id}:${it.distance.toInt()}:${it.source}" }
+        val key = list.joinToString(",") { "${it.entity.id}:${(it.distance / 2).toInt()}:${it.source}" }
         if (key == nearKey) return; nearKey = key
         nearBar.removeAllViews()
         nearScroll.visibility = if (list.isEmpty()) View.GONE else View.VISIBLE
@@ -232,7 +234,7 @@ class MainActivity : AppCompatActivity() {
     }
     private var edgeKey = ""
     private fun renderEdges(list: List<EdgeItem>) {
-        val key = list.joinToString("") { "${it.entity.id}${it.left}${it.distance.toInt()}" }
+        val key = list.joinToString("") { "${it.entity.id}${it.left}${(it.distance / 5).toInt()}" }
         if (key == edgeKey) return; edgeKey = key
         edgeLeft.removeAllViews(); edgeRight.removeAllViews()
         for (e in list.sortedBy { it.distance }.take(8)) {
@@ -275,6 +277,8 @@ class MainActivity : AppCompatActivity() {
     fun openPanel(p: String, data: JSONObject = JSONObject()) {
         data.put("entities", JSONArray(AppState.entities.map { it.raw }))
         if (p == "diag") data.put("native", nativeDiag())
+        AppState.lastSync.optJSONObject("me")?.let { data.put("me", it) }
+        data.put("show_nearby", Config.showNearby)
         val s = AppState.lastSync
         if (s.length() > 0) data.put("sync", JSONObject().put("place", s.opt("place") ?: JSONObject.NULL).put("drive_lock", s.optBoolean("drive_lock")))
         val l = location.location

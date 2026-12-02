@@ -24,6 +24,8 @@ final class RadarViewController: UIViewController, ARSessionDelegate {
     private var myEid: UInt32 = 0
     private var syncError: String?
     private var hasLidar = false
+    /// 雷達畫面是否顯示附近的人、車、店家（我的 → 顯示附近；預設隱藏，求救訊號一律顯示）
+    private var showNearby = UserDefaults.standard.bool(forKey: "ge.showNearby")
     private var serverVersion = ""
 
     // 介面
@@ -58,6 +60,7 @@ final class RadarViewController: UIViewController, ARSessionDelegate {
         buildHUD()
 
         uwb.arSession = arView.session
+        PanelWeb.shared.prepare()      // 預載面板網頁，按鈕可立即開啟
         uwb.onLog = { [weak self] m in self?.toast(m) }
         location.start(); motion.start()
         sos.attach(location: location, ble: ble)
@@ -120,6 +123,7 @@ final class RadarViewController: UIViewController, ARSessionDelegate {
                     if let f = (m["from"] as? NSNumber)?.intValue { self.uwb.receive(from: f, kind: m["kind"] as? String ?? "", payload: m["payload"] as? String ?? "") }
                 }
                 if let v = d["version"] as? String { self.serverVersion = v }
+                PanelWeb.shared.prepare()
                 let seenBle = Set(self.entities.filter { e in e.bleEid.map { self.ble.sightings[UInt32(truncatingIfNeeded: $0)] != nil } ?? false }.map { $0.ref })
                 self.uwb.maintain(candidates: self.entities, myDistance: { e in Geo.distance(loc.coordinate.latitude, loc.coordinate.longitude, e.lat, e.lon) }, near: seenBle)
                 self.syncError = nil
@@ -147,7 +151,8 @@ final class RadarViewController: UIViewController, ARSessionDelegate {
         guard let frame = arView.session.currentFrame else { return }
         let size = arView.bounds.size
         detector.process(frame: frame, viewSize: size)
-        let (places, near, edges) = fusion.place(entities: entities, frame: frame, viewSize: size, fy: detector.fyView, tracks: detector.tracks,
+        let shown = showNearby ? entities : entities.filter { $0.kind == "sos" }
+        let (places, near, edges) = fusion.place(entities: shown, frame: frame, viewSize: size, fy: detector.fyView, tracks: detector.tracks,
                                                  uwb: uwb.readings, ble: ble.sightings, myLoc: location.location, heading: location.heading)
         renderBubbles(places)
         renderNear(near); renderEdges(edges)
@@ -160,6 +165,7 @@ final class RadarViewController: UIViewController, ARSessionDelegate {
         st.append("藍牙 \(ble.sightings.count)")
         st.append("人 \(detector.lastCount.person) · 車 \(detector.lastCount.vehicle)")
         if hasLidar { st.append("LiDAR") }
+        if !showNearby { st.append("附近已隱藏（我的 → 顯示附近）") }
         if let e = syncError { st.append("同步失敗：\(e)") }
         statusLbl.text = st.joined(separator: " · ")
         statusLbl.backgroundColor = syncError != nil ? UIColor.systemRed.withAlphaComponent(0.85) : UIColor.black.withAlphaComponent(0.55)
@@ -200,7 +206,8 @@ final class RadarViewController: UIViewController, ARSessionDelegate {
 
     private var nearKey = ""
     private func renderNear(_ list: [NearItem]) {
-        let key = list.map { "\($0.entity.id):\(Int($0.distance)):\($0.source)" }.joined(separator: ",")
+        // 距離以 2 m 為單位才重建，避免按鈕一直被重建而按不到
+        let key = list.map { "\($0.entity.id):\(Int($0.distance / 2)):\($0.source.prefix(4))" }.joined(separator: ",")
         guard key != nearKey else { return }; nearKey = key
         nearBar.arrangedSubviews.forEach { $0.removeFromSuperview() }
         nearScroll.isHidden = list.isEmpty; nearTitle.isHidden = list.isEmpty
@@ -218,7 +225,7 @@ final class RadarViewController: UIViewController, ARSessionDelegate {
     }
     private var edgeKey = ""
     private func renderEdges(_ list: [EdgeItem]) {
-        let key = list.map { "\($0.entity.id)\($0.left)\(Int($0.distance))" }.joined()
+        let key = list.map { "\($0.entity.id)\($0.left)\(Int($0.distance / 5))" }.joined()
         guard key != edgeKey else { return }; edgeKey = key
         [edgeLeft, edgeRight].forEach { s in s.arrangedSubviews.forEach { $0.removeFromSuperview() } }
         for (i, e) in list.sorted(by: { $0.distance < $1.distance }).enumerated() where i < 8 {
@@ -273,7 +280,7 @@ final class RadarViewController: UIViewController, ARSessionDelegate {
 
         nearTitle.text = "就在你附近（距離太近，GPS 無法判斷方向）"; nearTitle.font = .systemFont(ofSize: 12, weight: .bold); nearTitle.textColor = .white
         nearBar.axis = .horizontal; nearBar.spacing = 8
-        nearScroll.addSubview(nearBar); nearScroll.showsHorizontalScrollIndicator = false
+        nearScroll.addSubview(nearBar); nearScroll.showsHorizontalScrollIndicator = false; nearScroll.delaysContentTouches = false
         nearBar.translatesAutoresizingMaskIntoConstraints = false
         edgeLeft.axis = .vertical; edgeRight.axis = .vertical; edgeLeft.spacing = 6; edgeRight.spacing = 6
         edgeLeft.alignment = .leading; edgeRight.alignment = .trailing
@@ -364,12 +371,19 @@ final class RadarViewController: UIViewController, ARSessionDelegate {
         d["entities"] = entities.map { $0.raw }
         if !lastSync.isEmpty { d["sync"] = ["place": lastSync["place"] ?? NSNull(), "drive_lock": lastSync["drive_lock"] ?? false] }
         if p == "diag" { d["native"] = nativeDiag() }
+        if let me = lastSync["me"] { d["me"] = me }
+        d["show_nearby"] = showNearby
         let vc = WebPanelController(panel: p, data: d, location: location.location, heading: location.heading)
         vc.onSOS = { [weak self] active, details in
             guard let s = self else { return }
             if active { s.sos.start(details: details, eid: s.myEid) } else { s.sos.stop(eid: s.myEid) }
         }
         vc.onRefresh = { [weak self] in self?.doSync() }
+        vc.onShowNearby = { [weak self] on in
+            guard let s = self else { return }
+            s.showNearby = on; UserDefaults.standard.set(on, forKey: "ge.showNearby")
+            s.nearKey = ""; s.edgeKey = ""
+        }
         vc.modalPresentationStyle = .pageSheet
         if let sheet = vc.sheetPresentationController { sheet.detents = [.large()]; sheet.prefersGrabberVisible = true }
         present(vc, animated: true)
