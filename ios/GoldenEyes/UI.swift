@@ -427,9 +427,19 @@ final class SOSService {
 final class AppDelegate: UIResponder, UIApplicationDelegate {
     var window: UIWindow?
     func application(_ app: UIApplication, didFinishLaunchingWithOptions opts: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
+        CrashLog.install()
         window = UIWindow(frame: UIScreen.main.bounds)
         window?.overrideUserInterfaceStyle = .dark
         showRoot()
+        // 上次閃退：顯示原因並送回伺服器，方便修正
+        if let log = CrashLog.take() {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+                let a = UIAlertController(title: "上次 App 意外關閉", message: "請按「複製紀錄」，把內容貼給開發者以便修正。\n\n" + String(log.prefix(400)), preferredStyle: .alert)
+                a.addAction(UIAlertAction(title: "複製紀錄", style: .default) { _ in UIPasteboard.general.string = log })
+                a.addAction(UIAlertAction(title: "好", style: .cancel))
+                self?.window?.rootViewController?.topmost.present(a, animated: true)
+            }
+        }
         window?.makeKeyAndVisible()
         return true
     }
@@ -452,4 +462,37 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
         window?.rootViewController?.dismiss(animated: false)
         showRoot()
     }
+}
+
+
+// MARK: - 閃退紀錄（下次開啟時顯示並回報）
+enum CrashLog {
+    static var path: String { NSTemporaryDirectory() + "ge-crash.txt" }
+    static var header = ""
+    static func install() {
+        header = "黃金瞳 \(Config.version) · iOS \(UIDevice.current.systemVersion) · \(UIDevice.current.model)"
+        _ = path
+        NSSetUncaughtExceptionHandler { e in
+            CrashLog.write("例外：\(e.name.rawValue) \(e.reason ?? "")\n" + e.callStackSymbols.prefix(40).joined(separator: "\n"))
+        }
+        for s in [SIGABRT, SIGSEGV, SIGBUS, SIGILL, SIGTRAP, SIGFPE] {
+            signal(s) { sig in
+                CrashLog.write("訊號 \(sig)\n" + Thread.callStackSymbols.prefix(40).joined(separator: "\n"))
+                signal(sig, SIG_DFL); raise(sig)
+            }
+        }
+    }
+    static func write(_ s: String) {
+        let text = header + " · \(Date())\n" + s
+        try? text.write(toFile: path, atomically: false, encoding: .utf8)
+    }
+    static func take() -> String? {
+        guard let s = try? String(contentsOfFile: path, encoding: .utf8) else { return nil }
+        try? FileManager.default.removeItem(atPath: path)
+        return s
+    }
+}
+
+extension UIViewController {
+    var topmost: UIViewController { presentedViewController?.topmost ?? self }
 }
