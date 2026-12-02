@@ -41,7 +41,7 @@ performance_schema = OFF
 max_connections = 60
 skip-name-resolve
 EOF
-systemctl restart mariadb
+systemctl enable -q mariadb; systemctl restart mariadb
 mkdir -p $ETC && chmod 700 $ETC
 if [ ! -f $ETC/db.pass ]; then head -c 24 /dev/urandom | base64 | tr -dc 'A-Za-z0-9' > $ETC/db.pass; fi
 DBPASS="$(cat $ETC/db.pass)"
@@ -63,7 +63,7 @@ upload_max_filesize=8M
 post_max_size=8M
 date.timezone=Asia/Taipei
 EOF
-systemctl restart php8.3-fpm
+systemctl enable -q php8.3-fpm; systemctl restart php8.3-fpm
 
 say "5/9 即時推播伺服器"
 [ -f $ETC/push.secret ] || head -c 32 /dev/urandom | base64 | tr -dc 'A-Za-z0-9' > $ETC/push.secret
@@ -118,7 +118,7 @@ server {
 EOF
 ln -sf /etc/nginx/sites-available/goldeneyes /etc/nginx/sites-enabled/goldeneyes
 rm -f /etc/nginx/sites-enabled/default
-nginx -t && systemctl reload nginx
+nginx -t && systemctl enable -q nginx && systemctl restart nginx
 
 say "7/9 下載黃金瞳網站與推播程式"
 cat > /usr/local/bin/ge-update <<'EOF'
