@@ -34,8 +34,19 @@ import kotlin.math.roundToInt
 object AppState {
     var ble: BleSvc? = null
     var myEid = 0
-    /** 主畫面是否在前景 */
+    /** App 畫面（雷達或面板）是否在前景 */
     var fg = false
+    private var uiCount = 0
+    /** 雷達或面板畫面出現：停止背景服務 */
+    fun uiStart(c: android.content.Context) { uiCount++; if (uiCount == 1) { fg = true; BgService.stop(c) } }
+    /** 所有畫面都離開（回桌面、關螢幕、切到其他 App）：依設定交給背景服務，或停止麥克風與藍牙 */
+    fun uiStop(c: android.content.Context) {
+        uiCount = maxOf(0, uiCount - 1)
+        if (uiCount > 0) return
+        fg = false
+        if (Config.bgAllowed && Config.token != null) { ble?.stopScan(); BgService.start(c) }
+        else { if (!Config.sosActive) ble?.stop(); SonarEngine.get(c).stop() }
+    }
     var entities: List<Entity> = emptyList()
     var lastSync = JSONObject()
 }
@@ -62,6 +73,7 @@ class MainActivity : AppCompatActivity() {
     private val sonarLink by lazy { SonarLink(sonarEng) }
     private val sonarRanges = HashMap<Int, Pair<Double, Long>>()
     private val noSonarUntil = HashMap<Int, Long>()
+    private val sonarNext = HashMap<Int, Long>()
     private val sonarFails = HashMap<Int, Int>()
     private var lastSonarTry = 0L
     private var lastMoveSent = 0L
@@ -111,6 +123,8 @@ class MainActivity : AppCompatActivity() {
         startAll()
     }
     override fun onPause() { super.onPause(); stopAll() }
+    override fun onStart() { super.onStart(); AppState.uiStart(this) }
+    override fun onStop() { super.onStop(); AppState.uiStop(this) }
 
     private fun requiredPerms(): List<String> {
         val l = mutableListOf(Manifest.permission.CAMERA, Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION)
@@ -125,13 +139,12 @@ class MainActivity : AppCompatActivity() {
     private fun startAll() {
         if (started) return
         started = true
-        AppState.fg = true
-        BgService.stop(this)
         if (has(Manifest.permission.RECORD_AUDIO)) sonarEng.start()
         sonarLink.send = { to, data -> push.relay(to, data) }
         sonarLink.onRange = { peer, d -> sonarFails[peer] = 0; sonarRanges[peer] = d to System.currentTimeMillis() }
         sonarLink.onFail = { peer ->
             val n = (sonarFails[peer] ?: 0) + 1; sonarFails[peer] = n
+            sonarNext[peer] = System.currentTimeMillis() + 1000
             if (n >= 4) { noSonarUntil[peer] = System.currentTimeMillis() + 30_000; sonarFails[peer] = 0 }
         }
         push.onRelay = { from, data -> sonarLink.handle(from, data) }
@@ -156,11 +169,8 @@ class MainActivity : AppCompatActivity() {
     private fun stopAll() {
         if (!started) return
         started = false
-        AppState.fg = false
+        // 開面板時只停相機與運算（介面更順）；藍牙信標與麥克風保留，回到桌面時由 AppState.uiStop 決定是否交給背景服務
         loops?.cancel(); push.stop(); location.stop(); orient.stop(); motion.stop(); uwb.stopAll()
-        val bg = Config.bgAllowed && Config.token != null
-        // 背景執行：交給前景服務繼續定位、同步、回應聲波測距與藍牙信標
-        if (bg) { ble.stopScan(); BgService.start(this) } else { if (!Config.sosActive) ble.stop(); sonarEng.stop() }
         try { ProcessCameraProvider.getInstance(this).get().unbindAll() } catch (_: Exception) {}
     }
 
@@ -288,14 +298,17 @@ class MainActivity : AppCompatActivity() {
         val now = System.currentTimeMillis()
         val sp = motion.walkSpeed
         if (push.connected && now - lastMoveSent > (if (kotlin.math.abs(sp - lastMoveSpeed) > 0.3) 500 else 3000)) { push.sendMove(sp, myCap); lastMoveSent = now; lastMoveSpeed = sp }
-        if (!sonarEng.running || !push.connected || sonarLink.busy || now - lastSonarTry < 150) return
+        if (!sonarEng.running || !push.connected || sonarLink.busy || now - lastSonarTry < 250) return
         val loc = location.location
         val cand = AppState.entities.filter { e ->
             e.movable && (e.platform == "ios" || e.platform == "android") && (noSonarUntil[e.ref] ?: 0) < now &&
                 ((e.bleEid?.let { ble.sightings.containsKey(it) } ?: false) || (loc?.let { Geo.distance(it.latitude, it.longitude, e.lat, e.lon) < 60 } ?: false)) &&
-                !(uwb.readings[e.ref]?.let { now - it.t < 1500 && it.azimuth != null } ?: false)
+                !(uwb.readings[e.ref]?.let { now - it.t < 1500 && it.azimuth != null } ?: false) &&
+                (sonarNext[e.ref] ?: 0L) < now
         }.minByOrNull { sonarRanges[it.ref]?.second ?: 0L } ?: return
         lastSonarTry = now
+        // 已對應到畫面人物者每 1 秒、其他每 0.3 秒（避免聲波運算佔滿 CPU）
+        sonarNext[cand.ref] = now + (if (fusion.lastMethod[cand.id] == PlaceMethod.SONAR.label) 1000 else 300)
         sonarLink.range(cand.ref)
     }
 

@@ -88,6 +88,8 @@ class WebPanelActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() { web.destroy(); super.onDestroy() }
+    override fun onStart() { super.onStart(); AppState.uiStart(this) }
+    override fun onStop() { super.onStop(); AppState.uiStop(this) }
 
     inner class Bridge {
         @JavascriptInterface

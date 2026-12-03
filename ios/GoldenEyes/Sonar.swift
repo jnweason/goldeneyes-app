@@ -68,6 +68,7 @@ final class SonarEngine {
         ring = [Float](repeating: 0, count: ringCap)
         let u = makeChirp(SonarEngine.up.f0, SonarEngine.up.f1), d = makeChirp(SonarEngine.dn.f0, SonarEngine.dn.f1)
         tUpR = u.re; tUpI = u.im; tDnR = d.re; tDnI = d.im
+        dspLock.lock(); specCache = [:]; dspLock.unlock()
         guard let outFmt = AVAudioFormat(standardFormatWithSampleRate: fs, channels: 1) else { error = "音訊格式錯誤"; return false }
         func pcm(_ x: [Float]) -> AVAudioPCMBuffer? {
             guard let b = AVAudioPCMBuffer(pcmFormat: outFmt, frameCapacity: AVAudioFrameCount(x.count)), let ch = b.floatChannelData?[0] else { return nil }
@@ -124,6 +125,55 @@ final class SonarEngine {
         return at
     }
 
+    // MARK: FFT 匹配濾波
+    private var fftSetup: FFTSetup? = vDSP_create_fftsetup(17, FFTRadix(kFFTRadix2))
+    private var specCache: [Int: (re: [Float], im: [Float])] = [:]
+    private let dspLock = NSLock()
+    /// 模板頻譜 W = conj(FFT(實部模板)) + i·conj(FFT(虛部模板))，相關結果 = IFFT(X·W)
+    private func templateSpectrum(up: Bool, log2n: Int) -> (re: [Float], im: [Float])? {
+        let key = log2n * 2 + (up ? 1 : 0)
+        if let c = specCache[key] { return c }
+        guard let setup = fftSetup else { return nil }
+        let n = 1 << log2n
+        let tr = up ? tUpR : tDnR, ti = up ? tUpI : tDnI
+        var aR = [Float](repeating: 0, count: n), aI = [Float](repeating: 0, count: n)
+        var bR = [Float](repeating: 0, count: n), bI = [Float](repeating: 0, count: n)
+        for i in 0..<tr.count { aR[i] = tr[i]; bR[i] = ti[i] }
+        aR.withUnsafeMutableBufferPointer { r in aI.withUnsafeMutableBufferPointer { im in
+            var sc = DSPSplitComplex(realp: r.baseAddress!, imagp: im.baseAddress!)
+            vDSP_fft_zip(setup, &sc, 1, vDSP_Length(log2n), FFTDirection(kFFTDirection_Forward)) } }
+        bR.withUnsafeMutableBufferPointer { r in bI.withUnsafeMutableBufferPointer { im in
+            var sc = DSPSplitComplex(realp: r.baseAddress!, imagp: im.baseAddress!)
+            vDSP_fft_zip(setup, &sc, 1, vDSP_Length(log2n), FFTDirection(kFFTDirection_Forward)) } }
+        var wR = [Float](repeating: 0, count: n), wI = [Float](repeating: 0, count: n)
+        for k in 0..<n { wR[k] = aR[k] + bI[k]; wI[k] = bR[k] - aI[k] }
+        specCache[key] = (wR, wI)
+        return (wR, wI)
+    }
+    private func fftEnvelope(seg: [Float], up: Bool, outCount N: Int) -> [Float]? {
+        dspLock.lock(); defer { dspLock.unlock() }
+        let P = (up ? tUpR : tDnR).count
+        var log2n = 10
+        while (1 << log2n) < seg.count + P { log2n += 1 }
+        guard log2n <= 17, let setup = fftSetup, let w = templateSpectrum(up: up, log2n: log2n) else { return nil }
+        let n = 1 << log2n
+        var xr = [Float](repeating: 0, count: n), xi = [Float](repeating: 0, count: n)
+        for i in 0..<seg.count { xr[i] = seg[i] }
+        xr.withUnsafeMutableBufferPointer { r in xi.withUnsafeMutableBufferPointer { im in
+            var sc = DSPSplitComplex(realp: r.baseAddress!, imagp: im.baseAddress!)
+            vDSP_fft_zip(setup, &sc, 1, vDSP_Length(log2n), FFTDirection(kFFTDirection_Forward))
+            let rp = r.baseAddress!, ip = im.baseAddress!
+            for k in 0..<n {
+                let a = rp[k], b = ip[k], c = w.re[k], d = w.im[k]
+                rp[k] = a * c - b * d; ip[k] = a * d + b * c
+            }
+            vDSP_fft_zip(setup, &sc, 1, vDSP_Length(log2n), FFTDirection(kFFTDirection_Inverse))
+        } }
+        var env = [Float](repeating: 0, count: N)
+        for i in 0..<N { env[i] = (xr[i] * xr[i] + xi[i] * xi[i]).squareRoot() }
+        return env
+    }
+
     /// 在 [from, to) 樣本範圍內尋找聲波，回傳開始位置（次樣本精度）與訊噪比
     func detect(up: Bool, from: Int64, to: Int64) -> (pos: Double, snr: Float)? {
         let tr = up ? tUpR : tDnR, ti = up ? tUpI : tDnI
@@ -137,11 +187,8 @@ final class SonarEngine {
         for i in 0..<L { seg[i] = ring[r]; r += 1; if r == ringCap { r = 0 } }
         lock.unlock()
         let N = L - P + 1
-        var cr = [Float](repeating: 0, count: N), ci = [Float](repeating: 0, count: N)
-        vDSP_conv(seg, 1, tr, 1, &cr, 1, vDSP_Length(N), vDSP_Length(P))
-        vDSP_conv(seg, 1, ti, 1, &ci, 1, vDSP_Length(N), vDSP_Length(P))
-        var env = [Float](repeating: 0, count: N)
-        for i in 0..<N { env[i] = (cr[i] * cr[i] + ci[i] * ci[i]).squareRoot() }
+        // v1.5.3：改用 FFT 計算匹配濾波（原本直接卷積每次約 1 億次乘法，持續佔滿 CPU 造成介面卡頓；FFT 快 50 倍以上）
+        guard let env = fftEnvelope(seg: seg, up: up, outCount: N) else { return nil }
         var M: Float = 0; var k: vDSP_Length = 0
         vDSP_maxvi(env, 1, &M, &k, vDSP_Length(N))
         var sorted = env; sorted.sort()

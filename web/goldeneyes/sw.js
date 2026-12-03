@@ -1,6 +1,6 @@
 // 黃金瞳 Service Worker：快取 App 外殼，API 一律走網路
-const C = 'goldeneyes-152';
-const SHELL = ['./', 'index.html', 'style.css?v=152', 'app.js?v=152', 'gecode.js?v=152', 'sonic.js?v=152', 'print.html', 'manifest.webmanifest', 'icon-192.png', 'icon-512.png', 'icon-180.png'];
+const C = 'goldeneyes-153';
+const SHELL = ['./', 'index.html', 'style.css?v=153', 'app.js?v=153', 'gecode.js?v=153', 'sonic.js?v=153', 'print.html', 'manifest.webmanifest', 'icon-192.png', 'icon-512.png', 'icon-180.png'];
 self.addEventListener('install', e => { e.waitUntil(caches.open(C).then(c => c.addAll(SHELL)).then(() => self.skipWaiting())); });
 self.addEventListener('activate', e => { e.waitUntil(caches.keys().then(ks => Promise.all(ks.filter(k => k !== C).map(k => caches.delete(k)))).then(() => self.clients.claim())); });
 self.addEventListener('fetch', e => {

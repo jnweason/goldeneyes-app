@@ -20,6 +20,9 @@ final class RadarViewController: UIViewController, ARSessionDelegate {
     private var locators: [Int: PeerLocator] = [:]
     private var sonarFails: [Int: Int] = [:]
     private var noSonarUntil: [Int: Date] = [:]
+    /// 每位對象下次可測距時間（已定位者每 1 秒、定位中每 0.3 秒、失敗後 1 秒）：避免聲波運算佔滿 CPU
+    private var sonarNext: [Int: Date] = [:]
+    private var tickN = 0
     /// 附近用戶回報的狀態（版本、麥克風、附近互動權限、是否在雷達畫面），經即時推播每 3 秒更新
     private var peerCap: [Int: (s: String, t: Date)] = [:]
     /// 我的狀態字串：v版本,m麥克風,u附近互動,f雷達畫面
@@ -94,6 +97,7 @@ final class RadarViewController: UIViewController, ARSessionDelegate {
         sonar.onFail = { [weak self] peer in
             guard let s = self else { return }
             s.sonarFails[peer, default: 0] += 1
+            s.sonarNext[peer] = Date().addingTimeInterval(1.0)
             if s.sonarFails[peer, default: 0] >= 4 { s.noSonarUntil[peer] = Date().addingTimeInterval(30); s.sonarFails[peer] = 0 }
         }
         push.onRelay = { [weak self] from, data in self?.sonar.handle(from: from, data: data) }
@@ -138,10 +142,12 @@ final class RadarViewController: UIViewController, ARSessionDelegate {
         let nowD = Date(), now = CACurrentMediaTime()
         let loc = location.location
         // 1. 排程：一次量一位，未定位的人優先
-        if SonarEngine.shared.running, push.connected, !sonar.busy, nowD.timeIntervalSince(lastSonarTry) > 0.15 {
+        // 有面板開著（訊息、店家、我的…）時不主動測距，讓介面保持流暢；仍會回應別人的測距
+        if SonarEngine.shared.running, push.connected, !sonar.busy, presentedViewController == nil, nowD.timeIntervalSince(lastSonarTry) > 0.25 {
             let cands = entities.filter { e in
                 guard e.movable, e.platform == "ios" || e.platform == "android" else { return false }
                 if let u = noSonarUntil[e.ref], u > nowD { return false }
+                if let n = sonarNext[e.ref], n > nowD { return false }
                 if let r = uwb.readings[e.ref], nowD.timeIntervalSince(r.t) < 1.5, r.world != nil || r.direction != nil { return false }   // UWB 已精準
                 let bleSeen = e.bleEid.map { ble.sightings[UInt32(truncatingIfNeeded: $0)] != nil } ?? false
                 let gd = loc.map { Geo.distance($0.coordinate.latitude, $0.coordinate.longitude, e.lat, e.lon) } ?? 999
@@ -152,7 +158,12 @@ final class RadarViewController: UIViewController, ARSessionDelegate {
                 if ca != cb { return !ca }
                 return (la?.lastRangeT ?? .distantPast) < (lb?.lastRangeT ?? .distantPast)
             }
-            if let e = cands.first { lastSonarTry = nowD; sonar.range(peer: e.ref) }
+            if let e = cands.first {
+                lastSonarTry = nowD
+                let L = locators[e.ref]
+                sonarNext[e.ref] = nowD.addingTimeInterval((L?.converged ?? false) || L?.boundTrack != nil ? 1.0 : 0.3)
+                sonar.range(peer: e.ref)
+            }
         }
         // 2. 推進＋相機確認
         for (ref, L) in locators {
@@ -366,6 +377,8 @@ final class RadarViewController: UIViewController, ARSessionDelegate {
 
     // MARK: - 每幀
     @objc private func tick() {
+        // 面板（訊息、店家、救援、我的、⋯）開著時畫面被蓋住：暫停影像辨識與標籤運算，把 CPU 讓給介面
+        if presentedViewController != nil { return }
         guard let frame = arView.session.currentFrame else { return }
         let size = arView.bounds.size
         powerTune(frame)
@@ -373,7 +386,8 @@ final class RadarViewController: UIViewController, ARSessionDelegate {
         detector.predict(frame: frame, viewSize: size)      // 每幀依相機轉動與目標速度更新框：標籤即時跟隨
         // 人、車、裝置、求救一律即時顯示；店家與大樓由「顯示附近」控制
         let shown = showNearby ? entities : entities.filter { $0.kind != "merchant" && $0.kind != "building" }
-        sonarTick(frame)
+        tickN &+= 1
+        if tickN % 3 == 0 { sonarTick(frame) }          // 粒子濾波 10 Hz 已足夠，減少主執行緒負擔
         let (places, near, edges) = fusion.place(entities: shown, frame: frame, viewSize: size, fy: detector.fyView, tracks: detector.tracks,
                                                  uwb: uwb.readings, ble: ble.sightings, myLoc: location.location, heading: location.heading,
                                                  sonar: sonarViews)
@@ -396,7 +410,8 @@ final class RadarViewController: UIViewController, ARSessionDelegate {
         if SonarEngine.shared.running { st.append("聲波 \(sonar.stats.ok)") }
         if let e = syncError { st.append("同步失敗：\(e)") }
         if let h = hints.first { st.append(h) }
-        statusLbl.text = st.joined(separator: " · ")
+        let stText = st.joined(separator: " · ")
+        if statusLbl.text != stText { statusLbl.text = stText }
         statusLbl.backgroundColor = syncError != nil ? UIColor.systemRed.withAlphaComponent(0.85) : UIColor.black.withAlphaComponent(0.55)
     }
 
