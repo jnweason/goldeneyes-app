@@ -91,6 +91,7 @@ function onClient(c, m) {
   if (m.t === 'mv') {
     const p = pos.get(c.uid); if (!p) return;
     const msg = { t: 'mv', from: c.uid, sp: +m.sp || 0, st: +m.st || 0 };
+    if (typeof m.c === 'string' && m.c.length <= 40) msg.c = m.c;   // 狀態：版本、麥克風、附近互動、雷達畫面
     for (const [uid, set] of socks) {
       if (uid === c.uid) continue;
       const q = pos.get(uid); if (!q || dist(p, q) > MV_M) continue;

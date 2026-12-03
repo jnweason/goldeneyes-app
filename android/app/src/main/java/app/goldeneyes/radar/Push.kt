@@ -15,7 +15,7 @@ class PushClient(private val scope: CoroutineScope) {
     var onRelay: ((Int, Map<String, Any?>) -> Unit)? = null
     var onRelayFail: ((Int) -> Unit)? = null
     /** 附近用戶移動狀態（m/s） */
-    var onMove: ((Int, Double) -> Unit)? = null
+    var onMove: ((Int, Double, String?) -> Unit)? = null
     @Volatile var connected = false; private set
     @Volatile var unavailable = false; private set
     private val client = OkHttpClient.Builder().pingInterval(25, TimeUnit.SECONDS).readTimeout(0, TimeUnit.MILLISECONDS).build()
@@ -32,7 +32,7 @@ class PushClient(private val scope: CoroutineScope) {
 
     fun sendJSON(o: JSONObject) { if (connected) ws?.send(o.toString()) }
     fun relay(to: Int, data: Map<String, Any>) { sendJSON(JSONObject().put("t", "relay").put("to", to).put("data", JSONObject(data))) }
-    fun sendMove(speed: Double) { sendJSON(JSONObject().put("t", "mv").put("sp", Math.round(speed * 100) / 100.0)) }
+    fun sendMove(speed: Double, cap: String) { sendJSON(JSONObject().put("t", "mv").put("sp", Math.round(speed * 100) / 100.0).put("c", cap)) }
 
     private fun connect() {
         if (stopped || ws != null || connecting) return
@@ -55,7 +55,7 @@ class PushClient(private val scope: CoroutineScope) {
                                 main.post { onRelay?.invoke(from, m) }
                             }
                             "relay_fail" -> { val to = j.optInt("to"); main.post { onRelayFail?.invoke(to) } }
-                            "mv" -> { val sp = j.optDouble("sp", 0.0); main.post { onMove?.invoke(from, sp) } }
+                            "mv" -> { val sp = j.optDouble("sp", 0.0); val c = j.optString("c", "").ifEmpty { null }; main.post { onMove?.invoke(from, sp, c) } }
                         }
                     }
                     override fun onClosed(w: WebSocket, code: Int, reason: String) { lost(w) }

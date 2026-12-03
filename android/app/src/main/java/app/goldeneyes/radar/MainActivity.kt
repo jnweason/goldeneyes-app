@@ -66,6 +66,9 @@ class MainActivity : AppCompatActivity() {
     private var lastSonarTry = 0L
     private var lastMoveSent = 0L
     private var lastMoveSpeed = -1.0
+    /** 附近用戶回報的狀態（版本、麥克風、附近互動、是否在雷達畫面） */
+    private val peerCap = HashMap<Int, Pair<String, Long>>()
+    private val myCap: String get() = "v${Config.VERSION},m${if (sonarEng.running) 1 else 0},u2,f${if (started) 1 else 0}"
     private var syncAgain = false
 
     private lateinit var location: LocationSvc
@@ -132,6 +135,7 @@ class MainActivity : AppCompatActivity() {
             if (n >= 4) { noSonarUntil[peer] = System.currentTimeMillis() + 30_000; sonarFails[peer] = 0 }
         }
         push.onRelay = { from, data -> sonarLink.handle(from, data) }
+        push.onMove = { from, _, cap -> if (cap != null) peerCap[from] = cap to System.currentTimeMillis() }
         push.onRelayFail = { to -> noSonarUntil[to] = System.currentTimeMillis() + 20_000 }
         if (has(Manifest.permission.ACCESS_FINE_LOCATION) || has(Manifest.permission.ACCESS_COARSE_LOCATION)) location.start()
         orient.start(); motion.start()
@@ -264,11 +268,26 @@ class MainActivity : AppCompatActivity() {
         statusLbl.background = round(if (syncError != null) Color.argb(220, 229, 57, 53) else Color.argb(140, 0, 0, 0), 10f)
     }
 
+    private fun sonarDesc(e: Entity): String {
+        val now = System.currentTimeMillis()
+        var son = sonarRanges[e.ref]?.let { if (now - it.second < 6000) "聲波 ${"%.2f".format(it.first)}m" else null }
+            ?: sonarLink.lastFail[e.ref]?.let { "聲波失敗：$it" } ?: "聲波：未量測"
+        val c = peerCap[e.ref]
+        son += if (c != null && now - c.second < 12_000) {
+            val kv = c.first.split(",").filter { it.length > 1 }.associate { it.substring(0, 1) to it.substring(1) }
+            val parts = mutableListOf("App ${kv["v"] ?: "?"}")
+            parts += if (kv["m"] == "1") "麥克風 ✓" else "⚠︎ 麥克風未啟動（請對方允許麥克風）"
+            parts += if (kv["f"] == "1") "雷達畫面開啟中" else "⚠︎ 雷達畫面未開啟（在其他頁面或背景）"
+            " · 對方狀態：" + parts.joinToString(" · ")
+        } else " · 對方狀態：未回報（對方需 1.5.2 版以上，且 App 開在雷達畫面）"
+        return son
+    }
+
     // ───────── 聲波測距排程 ─────────
     private fun sonarStep() {
         val now = System.currentTimeMillis()
         val sp = motion.walkSpeed
-        if (push.connected && now - lastMoveSent > (if (kotlin.math.abs(sp - lastMoveSpeed) > 0.3) 500 else 3000)) { push.sendMove(sp); lastMoveSent = now; lastMoveSpeed = sp }
+        if (push.connected && now - lastMoveSent > (if (kotlin.math.abs(sp - lastMoveSpeed) > 0.3) 500 else 3000)) { push.sendMove(sp, myCap); lastMoveSent = now; lastMoveSpeed = sp }
         if (!sonarEng.running || !push.connected || sonarLink.busy || now - lastSonarTry < 150) return
         val loc = location.location
         val cand = AppState.entities.filter { e ->
@@ -483,7 +502,7 @@ class MainActivity : AppCompatActivity() {
                 else -> "不支援"
             }
             peers.put(row(if (r != null) true else if (b != null) null else false, "${e.name}：目前以「${fusion.lastMethod[e.id] ?: "附近列"}」顯示",
-                "平台 ${e.platform} · GPS 距離 ${gd}m · 藍牙 ${b?.let { "%.1fm".format(it.dist) } ?: "未偵測"} · UWB $u"))
+                "平台 ${e.platform} · GPS 距離 ${gd}m · 藍牙 ${b?.let { "%.1fm".format(it.dist) } ?: "未偵測"} · UWB $u · " + sonarDesc(e)))
         }
         rows.put(row(sonarEng.running, if (sonarEng.running) "聲波測距：運作中" else "聲波測距：未啟動", sonarEng.error ?: "成功 ${sonarLink.ok} 次 · 失敗 ${sonarLink.fail} 次 · 替別人回應 ${sonarLink.served} 次 · 背景執行 ${if (Config.bgAllowed) "允許" else "不允許"}"))
         rows.put(row(if (push.connected) true else if (push.unavailable) null else false, if (push.connected) "即時推播：已連線（有人移動會立即更新）" else if (push.unavailable) "即時推播：這台伺服器不支援（共享主機），改用每 1–2 秒同步" else "即時推播：連線中…"))

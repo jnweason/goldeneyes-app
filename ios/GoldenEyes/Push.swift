@@ -8,7 +8,7 @@ final class PushClient: NSObject {
     var onRelay: ((Int, [String: Any]) -> Void)?
     var onRelayFail: ((Int) -> Void)?
     /// 附近用戶的移動狀態（速度 m/s）
-    var onMove: ((Int, Double) -> Void)?
+    var onMove: ((Int, Double, String?) -> Void)?
     private(set) var connected = false
     private(set) var unavailable = false
     private var task: URLSessionWebSocketTask?
@@ -30,7 +30,7 @@ final class PushClient: NSObject {
         ws.send(.string(s)) { _ in }
     }
     func relay(to: Int, data: [String: Any]) { sendJSON(["t": "relay", "to": to, "data": data]) }
-    func sendMove(speed: Double) { sendJSON(["t": "mv", "sp": (speed * 100).rounded() / 100]) }
+    func sendMove(speed: Double, cap: String) { sendJSON(["t": "mv", "sp": (speed * 100).rounded() / 100, "c": cap]) }
 
     private func connect() {
         guard !stopped, task == nil, !connecting else { return }
@@ -71,7 +71,7 @@ final class PushClient: NSObject {
                         case "poke": self.onPoke?(j["why"] as? [String] ?? [])
                         case "relay": if let d = j["data"] as? [String: Any] { self.onRelay?(from, d) }
                         case "relay_fail": if let to = (j["to"] as? NSNumber)?.intValue { self.onRelayFail?(to) }
-                        case "mv": self.onMove?(from, (j["sp"] as? NSNumber)?.doubleValue ?? 0)
+                        case "mv": self.onMove?(from, (j["sp"] as? NSNumber)?.doubleValue ?? 0, j["c"] as? String)
                         default: break
                         }
                     }

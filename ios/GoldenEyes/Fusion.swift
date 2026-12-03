@@ -42,7 +42,8 @@ final class FusionEngine {
     private var usedMotionT: [Int: Double] = [:]
     private(set) var gaitBind: [Int: Int] = [:]        // user id → track id
     private(set) var singleBind: [Int: Int] = [:]
-    private var lockBind: [String: (tid: Int, t: Double)] = [:]   // entity id → 影像鎖定的框（黏著）
+    private var lockBind: [String: (tid: Int, t: Double)] = [:]
+    private var nearBind: [String: (tid: Int, t: Double)] = [:]     // 近距推定（藍牙／聲波距離＋畫面唯一人物）   // entity id → 影像鎖定的框（黏著）
     private var smooth: [String: (lat: Double, lon: Double, t: Double)] = [:]
     private(set) var lastMethod: [String: PlaceMethod] = [:]
     var serverOffsetMs: Double = 0
@@ -142,6 +143,23 @@ final class FusionEngine {
             return abs(s[0].rect.midX - pt.x) * 2 < abs(s[1].rect.midX - pt.x) ? s[0] : nil
         }
         let up = simd_float3(0, 1, 0)
+        /// 近距推定：UWB、聲波方向都還沒有結果時的備援。
+        /// 條件全部成立才貼標籤：對方在 6 m 內（藍牙或聲波距離）、其他近距的黃金瞳用戶明顯更遠（或就在我身上）、
+        /// 畫面中只有一個同類框、框的遠近與距離大致吻合。之後由 UWB／聲波定位接手確認。
+        func nearGuess(_ e: Entity, _ d: Double, _ cls: String) -> PersonTrack? {
+            guard d < 6 else { return nil }
+            for o in entities where o.ref != e.ref && o.movable {
+                if let sv = sonar[o.ref], sv.range < 0.8 { continue }                 // 對方手機就在我身上（例如自己另一支手機）
+                if out.contains(where: { $0.entity.ref == o.ref && $0.method.verified }) { continue }
+                let od: Double? = sonar[o.ref].map { Double($0.range) } ?? o.bleEid.flatMap { ble[UInt32(truncatingIfNeeded: $0)] }.map { $0.dist }
+                if let od, od < max(2 * d, d + 1.5) { return nil }                   // 兩個人都很近、分不出是誰
+            }
+            if let b = nearBind[e.id], now - b.t < 3, let t0 = tracks[b.tid], !claimed.contains(t0.id), t0.cls == cls { return t0 }
+            let c = tracks.values.filter { !claimed.contains($0.id) && $0.cls == cls && $0.hits >= 2 }
+            guard c.count == 1, let t = c.first else { return nil }
+            if t.depth > 0 && (t.depth > 3 * d + 1.5 || t.depth < d / 3 - 0.5) { return nil }
+            return t
+        }
         // 處理順序：越可靠的越先（先搶到框）
         let ordered = entities.sorted { a, b in
             let ra = uwb[a.ref].map { Date().timeIntervalSince($0.t) < 1.5 } ?? false
@@ -191,7 +209,8 @@ final class FusionEngine {
                     }
                     put(e, pt, Double(sv.range), .sonar, onBox); continue
                 }
-                // 有聲波距離但方向尚未確定：不顯示（絕不用 GPS 亂貼），由狀態列提示使用者移動手機
+                // 有聲波距離但方向尚未確定：畫面中唯一且距離吻合的人 → 近距推定；否則不顯示，提示使用者移動手機
+                if let t = nearGuess(e, Double(sv.range), cls) { claimed.insert(t.id); nearBind[e.id] = (t.id, now); put(e, head(t), Double(sv.range), .single, true); continue }
                 near.append(NearItem(entity: e, distance: Double(sv.range), source: "聲波 \(String(format: "%.1f", sv.range))m 定位中")); continue
             }
             // ④ 步態比對（對方正在走路）
@@ -200,6 +219,9 @@ final class FusionEngine {
                 put(e, head(tr), tr.depth > 0 ? tr.depth : gd, .gait, true); continue
             }
             let ble1 = e.bleEid.flatMap { ble[UInt32(truncatingIfNeeded: $0)] }
+            if e.movable, let b = ble1, let t = nearGuess(e, b.dist, cls) {
+                claimed.insert(t.id); nearBind[e.id] = (t.id, now); put(e, head(t), t.depth > 0 ? t.depth : b.dist, .single, true); continue
+            }
             let sigma = max(5, hypot(myLoc?.horizontalAccuracy ?? 20, e.acc))
             if e.kind == "building", gd < (Double((e.raw["radius_m"] as? NSNumber)?.intValue ?? 40) + 20) { near.append(NearItem(entity: e, distance: gd, source: "你在建築內")); continue }
             if e.kind == "merchant", gd < max(8, 0.6 * sigma) { near.append(NearItem(entity: e, distance: gd, source: "就在這裡")); continue }

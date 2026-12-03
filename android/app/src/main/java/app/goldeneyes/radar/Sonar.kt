@@ -207,6 +207,23 @@ class SonarLink(private val eng: SonarEngine) {
     private var cur: Cur? = null
     private var serving: Int? = null
     var ok = 0; var fail = 0; var served = 0
+    /** 每位對象最近一次失敗的原因（診斷用） */
+    val lastFail = HashMap<Int, String>()
+
+    /** 等自己發出的聲波出現在麥克風資料中（喇叭輸出延遲每支手機不同，輪詢直到找到） */
+    fun awaitOwn(up: Boolean, e: Long, done: (Double?) -> Unit) {
+        val fs = eng.fs; val until = System.currentTimeMillis() + 1000
+        fun step() {
+            h.postDelayed({
+                val now = eng.now
+                val r = if (now > e + (0.08 * fs).toLong()) eng.detect(up, e - (0.05 * fs).toLong(), min(now - (0.04 * fs).toLong(), e + (0.7 * fs).toLong())) else null
+                if (r != null && r < now - 0.045 * fs) done(r)
+                else if (System.currentTimeMillis() > until || now > e + fs) done(null)
+                else step()
+            }, 40)
+        }
+        step()
+    }
 
     fun range(peer: Int) {
         if (busy || !eng.running) return
@@ -214,14 +231,14 @@ class SonarLink(private val eng: SonarEngine) {
         val sid = (1..999_999).random()
         cur = Cur(peer, sid)
         send?.invoke(peer, mapOf("k" to "sq", "sid" to sid))
-        main.postDelayed({ val c = cur; if (c != null && c.sid == sid && c.emitted == 0L) finish(false) }, 700)
+        main.postDelayed({ val c = cur; if (c != null && c.sid == sid && c.emitted == 0L) finish(false, "對方沒有回覆（對方 App 未開啟、版本太舊或沒有即時推播）") }, 700)
     }
-    private fun finish(success: Boolean) { val c = cur; if (c != null && !success) { fail++; onFail?.invoke(c.peer) }; cur = null; busy = false }
+    private fun finish(success: Boolean, why: String = "") { val c = cur; if (c != null && !success) { fail++; lastFail[c.peer] = why; onFail?.invoke(c.peer) }; cur = null; busy = false }
     private fun tryCompute() {
         val c = cur ?: return
         val a1 = c.a1 ?: return; val a2 = c.a2 ?: return; val dB = c.dB ?: return
         val d = SonarEngine.C / 2 * ((a2 - a1) - dB) / eng.fs + 0.13
-        if (d > 0.1 && d < 60) { ok++; cur = null; busy = false; onRange?.invoke(c.peer, d) } else finish(false)
+        if (d > 0.05 && d < 60) { ok++; lastFail.remove(c.peer); cur = null; busy = false; onRange?.invoke(c.peer, max(0.1, d)) } else finish(false, "計算結果異常（${"%.2f".format(d)} m）")
     }
 
     /** 收到中繼訊息（主執行緒） */
@@ -233,22 +250,20 @@ class SonarLink(private val eng: SonarEngine) {
             "sr" -> {
                 val c = cur ?: return
                 if (c.sid != sid || c.peer != from) return
-                if ((data["ok"] as? Number)?.toInt() != 1) { finish(false); return }
-                val fs = eng.fs
+                if ((data["ok"] as? Number)?.toInt() != 1) { finish(false, (data["why"] as? String)?.let { "對方無法回應：$it" } ?: "對方忙碌或麥克風未啟動"); return }
                 val e = eng.emit(true); c.emitted = e
-                h.postDelayed({
-                    val a1 = eng.detect(true, e - (0.05 * fs).toLong(), e + (0.4 * fs).toLong())
+                awaitOwn(true, e) { a1 ->
                     main.post {
                         if (cur !== c) return@post
-                        if (a1 == null) { finish(false); return@post }
-                        c.a1 = a1; poll(c, a1, System.currentTimeMillis() + 1200)
+                        if (a1 == null) { finish(false, "自己的麥克風沒聽到自己的聲波（喇叭被遮住或音量被系統限制）"); return@post }
+                        c.a1 = a1; poll(c, a1, System.currentTimeMillis() + 1500)
                     }
-                }, 120)
+                }
             }
             "sx" -> {
                 val c = cur ?: return
                 if (c.sid != sid || c.peer != from) return
-                val d = (data["d"] as? Number)?.toDouble() ?: run { finish(false); return }
+                val d = (data["d"] as? Number)?.toDouble() ?: run { finish(false, (data["why"] as? String)?.let { "對方：$it" } ?: "對方沒聽到我的聲波"); return }
                 c.dB = d; tryCompute()
             }
         }
@@ -264,18 +279,18 @@ class SonarLink(private val eng: SonarEngine) {
             main.post {
                 if (cur !== c) return@post
                 if (valid) { c.a2 = r; tryCompute(); return@post }
-                if (System.currentTimeMillis() > deadline) { finish(false); return@post }
+                if (System.currentTimeMillis() > deadline) { finish(false, "沒聽到對方的回應聲波"); return@post }
                 poll(c, a1, deadline)
             }
         }, 60)
     }
     private fun respond(peer: Int, sid: Int) {
-        if (!eng.running || busy || serving != null) { send?.invoke(peer, mapOf("k" to "sr", "sid" to sid, "ok" to 0)); return }
+        if (!eng.running || busy || serving != null) { send?.invoke(peer, mapOf("k" to "sr", "sid" to sid, "ok" to 0, "why" to (if (!eng.running) (eng.error ?: "麥克風未啟動") else "正在與其他人測距"))); return }
         serving = sid
         val fs = eng.fs
         val start = eng.now - (0.06 * fs).toLong()
         send?.invoke(peer, mapOf("k" to "sr", "sid" to sid, "ok" to 1))
-        val deadline = System.currentTimeMillis() + 1000
+        val deadline = System.currentTimeMillis() + 1500
         fun step() {
             h.postDelayed({
                 val now = eng.now
@@ -284,18 +299,17 @@ class SonarLink(private val eng: SonarEngine) {
                 if (b1 != null && b1 < now - 0.045 * fs && (from == start || b1 - from > 0.065 * fs)) {
                     main.post {
                         val e = eng.emit(false)
-                        h.postDelayed({
-                            val b2 = eng.detect(false, e - (0.05 * fs).toLong(), e + (0.4 * fs).toLong())
+                        awaitOwn(false, e) { b2 ->
                             main.post {
                                 if (b2 != null) { send?.invoke(peer, mapOf("k" to "sx", "sid" to sid, "d" to (b2 - b1))); served++ }
-                                else send?.invoke(peer, mapOf("k" to "sx", "sid" to sid))
+                                else send?.invoke(peer, mapOf("k" to "sx", "sid" to sid, "why" to "麥克風沒聽到自己的回應聲波"))
                                 serving = null
                             }
-                        }, 200)
+                        }
                     }
                     return@postDelayed
                 }
-                if (System.currentTimeMillis() > deadline) { main.post { send?.invoke(peer, mapOf("k" to "sx", "sid" to sid)); serving = null }; return@postDelayed }
+                if (System.currentTimeMillis() > deadline) { main.post { send?.invoke(peer, mapOf("k" to "sx", "sid" to sid, "why" to "沒聽到你的聲波")); serving = null }; return@postDelayed }
                 step()
             }, 50)
         }

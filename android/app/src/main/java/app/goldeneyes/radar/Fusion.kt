@@ -21,6 +21,7 @@ class FusionEngine {
     var singleBind: Map<Int, Int> = emptyMap(); private set
     private val lockBind = HashMap<String, Pair<Int, Long>>()
     private val sonarBind = HashMap<Int, Pair<Int, Long>>()
+    private val nearBind = HashMap<String, Pair<Int, Long>>()
     private val smooth = HashMap<String, Triple<Double, Double, Long>>()
     val lastMethod = HashMap<String, String>()
     var serverOffsetMs = 0.0
@@ -117,6 +118,25 @@ class FusionEngine {
             return if (abs(s[0].rect.centerX() - pt.x) * 2 < abs(s[1].rect.centerX() - pt.x)) s[0] else null
         }
 
+        /** 近距推定：對方 6 m 內、其他近距用戶明顯更遠、畫面只有一個同類框且遠近吻合 → 貼標籤（UWB／聲波確認前的備援） */
+        fun nearGuess(e: Entity, d: Double, c: String): PersonTrack? {
+            if (d >= 6) return null
+            for (o in entities) {
+                if (o.ref == e.ref || !o.movable) continue
+                val os = sonar[o.ref]?.takeIf { now - it.second < 4000 }?.first
+                if (os != null && os < 0.8) continue                                  // 對方手機就在我身上
+                if (out.any { it.entity.ref == o.ref && it.method.verified }) continue
+                val od = os ?: o.bleEid?.let { ble[it] }?.dist
+                if (od != null && od < max(2 * d, d + 1.5)) return null
+            }
+            nearBind[e.id]?.let { b -> if (now - b.second < 3000) tracks[b.first]?.let { t0 -> if (t0.id !in claimed && t0.cls == c) return t0 } }
+            val l = tracks.values.filter { it.id !in claimed && it.cls == c && it.hits >= 2 }
+            if (l.size != 1) return null
+            val t = l[0]
+            if (t.depth > 0 && (t.depth > 3 * d + 1.5 || t.depth < d / 3 - 0.5)) return null
+            return t
+        }
+
         val ordered = entities.sortedWith(compareByDescending<Entity> { e -> uwb[e.ref]?.let { r -> now - r.t < 1500 } ?: false }.thenByDescending { e -> gaitBind[e.ref] != null })
         for (e in ordered) {
             val (lat, lon) = if (e.movable) smoothed(e) else e.lat to e.lon
@@ -160,6 +180,10 @@ class FusionEngine {
                 put(e, head(tr), if (tr.depth > 0) tr.depth else gd, PlaceMethod.GAIT); continue
             }
             val b1 = e.bleEid?.let { ble[it] }
+            if (e.movable && b1 != null) {
+                val tg = nearGuess(e, b1.dist, c)
+                if (tg != null) { claimed += tg.id; nearBind[e.id] = tg.id to now; put(e, head(tg), if (tg.depth > 0) tg.depth else b1.dist, PlaceMethod.SINGLE); continue }
+            }
             val sigma = max(5.0, hypot((myLoc?.accuracy ?: 20f).toDouble(), e.acc))
             if (e.kind == "building" && gd < e.raw.optInt("radius_m", 40) + 20) { near += NearItem(e, gd, "你在建築內"); continue }
             if (e.kind == "merchant" && gd < max(8.0, 0.6 * sigma)) { near += NearItem(e, gd, "就在這裡"); continue }

@@ -81,7 +81,7 @@ class BgService : Service() {
                 if (tick % 3 == 0) sync()
                 val sp = motion?.walkSpeed ?: 0.0
                 val now = System.currentTimeMillis()
-                if (p.connected && now - lastMv > (if (kotlin.math.abs(sp - lastSp) > 0.3) 500 else 3000)) { p.sendMove(sp); lastMv = now; lastSp = sp }
+                if (p.connected && now - lastMv > (if (kotlin.math.abs(sp - lastSp) > 0.3) 500 else 3000)) { p.sendMove(sp, "v${Config.VERSION},m${if (eng.running) 1 else 0},u2,f0"); lastMv = now; lastSp = sp }
                 tick++; delay(1000)
             }
         }

@@ -20,6 +20,14 @@ final class RadarViewController: UIViewController, ARSessionDelegate {
     private var locators: [Int: PeerLocator] = [:]
     private var sonarFails: [Int: Int] = [:]
     private var noSonarUntil: [Int: Date] = [:]
+    /// 附近用戶回報的狀態（版本、麥克風、附近互動權限、是否在雷達畫面），經即時推播每 3 秒更新
+    private var peerCap: [Int: (s: String, t: Date)] = [:]
+    /// 我的狀態字串：v版本,m麥克風,u附近互動,f雷達畫面
+    private var myCap: String {
+        let fg = loopsOn && UIApplication.shared.applicationState == .active
+        let u = !UWBManager.supported ? 2 : (uwb.permissionDenied ? 0 : 1)
+        return "v\(Config.version),m\(SonarEngine.shared.running ? 1 : 0),u\(u),f\(fg ? 1 : 0)"
+    }
     private var lastSonarTry = Date.distantPast
     private var lastMoveSent = Date.distantPast
     private var lastMoveSpeed = -1.0
@@ -90,7 +98,10 @@ final class RadarViewController: UIViewController, ARSessionDelegate {
         }
         push.onRelay = { [weak self] from, data in self?.sonar.handle(from: from, data: data) }
         push.onRelayFail = { [weak self] to in self?.noSonarUntil[to] = Date().addingTimeInterval(20) }
-        push.onMove = { [weak self] from, sp in self?.locators[from]?.targetSpeed = Float(sp) + 0.03 }
+        push.onMove = { [weak self] from, sp, cap in
+            self?.locators[from]?.targetSpeed = Float(sp) + 0.03
+            if let cap { self?.peerCap[from] = (cap, Date()) }
+        }
         let nc = NotificationCenter.default
         nc.addObserver(self, selector: #selector(appBackground), name: UIApplication.didEnterBackgroundNotification, object: nil)
         nc.addObserver(self, selector: #selector(appForeground), name: UIApplication.willEnterForegroundNotification, object: nil)
@@ -180,7 +191,7 @@ final class RadarViewController: UIViewController, ARSessionDelegate {
         // 4. 告訴附近的人「我正在走／停下」（讓他們預測我的位置）
         let sp = motion.walkSpeed
         if push.connected, nowD.timeIntervalSince(lastMoveSent) > (abs(sp - lastMoveSpeed) > 0.3 ? 0.5 : 3) {
-            push.sendMove(speed: sp); lastMoveSent = nowD; lastMoveSpeed = sp
+            push.sendMove(speed: sp, cap: myCap); lastMoveSent = nowD; lastMoveSpeed = sp
         }
     }
     private var sonarViews: [Int: SonarView] {
@@ -208,6 +219,10 @@ final class RadarViewController: UIViewController, ARSessionDelegate {
             guard let s = self else { return }
             let gap: TimeInterval = s.push.connected ? 2.9 : (s.fastSync ? 0.9 : 1.9)
             if Date().timeIntervalSince(s.lastSyncAt) > gap { s.doSync() }
+            // 背景時畫面不更新，改由這裡每 3 秒回報狀態（讓附近的人知道我能不能被測距）
+            if s.push.connected, Date().timeIntervalSince(s.lastMoveSent) > 3 {
+                s.push.sendMove(speed: s.motion.walkSpeed, cap: s.myCap); s.lastMoveSent = Date(); s.lastMoveSpeed = s.motion.walkSpeed
+            }
         }
         push.onPoke = { [weak self] _ in
             guard let s = self else { return }
@@ -571,7 +586,19 @@ final class RadarViewController: UIViewController, ARSessionDelegate {
             var son = "聲波：未量測"
             if let L = locators[e.ref] {
                 son = String(format: "聲波 %.2fm · 量測 %d 次 · 不確定 ±%.1fm · 移動基線 %.1fm", L.lastRange, L.ranges, L.spread, L.baseline) + (L.converged ? " · 已定位" : " · 定位中") + (L.boundTrack != nil ? " · 已對應畫面人物" : "")
-            } else if let u = noSonarUntil[e.ref], u > Date() { son = "聲波：對方未回應（對方需 1.5 版以上並允許麥克風）" }
+            } else if let why = sonar.lastFail[e.ref] { son = "聲波失敗：\(why)" }
+            // 對方手機回報的狀態：直接指出是哪一步沒開
+            var capS = "對方狀態：未回報（對方需 1.5.2 版以上，且 App 開在雷達畫面）"
+            if let c = peerCap[e.ref], Date().timeIntervalSince(c.t) < 12 {
+                var kv: [String: String] = [:]
+                for p in c.s.split(separator: ",") where p.count > 1 { kv[String(p.prefix(1))] = String(p.dropFirst()) }
+                var parts = ["App \(kv["v"] ?? "?")"]
+                parts.append(kv["m"] == "1" ? "麥克風 ✓" : "⚠︎ 麥克風未啟動（請對方到 設定 → 黃金瞳 允許麥克風）")
+                if e.platform == "ios" { parts.append(kv["u"] == "1" ? "附近互動 ✓" : kv["u"] == "2" ? "此機型無 UWB" : "⚠︎ 未允許「附近互動」（請對方到 設定 → 黃金瞳 開啟）") }
+                parts.append(kv["f"] == "1" ? "雷達畫面開啟中" : "⚠︎ 雷達畫面未開啟（在其他頁面或背景）")
+                capS = "對方狀態：" + parts.joined(separator: " · ")
+            }
+            son += " · " + capS
             peers.append(row(u.0 == true || locators[e.ref]?.converged == true ? true : (bleS != nil ? nil : false), "\(e.name)：目前以「\(m)」顯示",
                              "平台 \(e.platform) · GPS 距離 \(gd < 0 ? "?" : String(si(gd)))m · 藍牙 \(bleS.map { String(format: "%.1fm", $0.dist) } ?? "未偵測") · UWB \(u.1) · \(son)"))
         }

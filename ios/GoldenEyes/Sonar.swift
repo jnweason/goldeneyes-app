@@ -176,6 +176,8 @@ final class SonarLink {
     private var cur: (peer: Int, sid: Int, emitted: Int64, a1: Double?, a2: Double?, dB: Double?, t0: Date)?
     private(set) var stats = (ok: 0, fail: 0, served: 0)
     var lastRange: [Int: (d: Double, t: Date)] = [:]
+    /// 每位對象最近一次失敗的原因（診斷用）
+    private(set) var lastFail: [Int: String] = [:]
 
     // MARK: 發起方
     func range(peer: Int) {
@@ -186,18 +188,36 @@ final class SonarLink {
         send?(peer, ["k": "sq", "sid": sid])
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.7) { [weak self] in
             guard let self, let c = self.cur, c.sid == sid, c.emitted == 0 else { return }
-            self.finish(ok: false)                               // 對方沒回應（不支援或忙碌）
+            self.finish(ok: false, why: "對方沒有回覆（對方 App 未開啟、版本太舊或沒有即時推播）")
         }
     }
-    private func finish(ok: Bool) {
-        if let c = cur, !ok { stats.fail += 1; onFail?(c.peer) }
+    private func finish(ok: Bool, why: String = "") {
+        if let c = cur, !ok { stats.fail += 1; lastFail[c.peer] = why; onFail?(c.peer) }
         cur = nil; busy = false
+    }
+    /// 等自己發出的聲波出現在麥克風資料中。
+    /// iOS 麥克風資料約每 0.1 秒才送來一批（與要求的 bufferSize 無關），所以不能「固定等 0.12 秒」就找，要輪詢直到找到。
+    func awaitOwn(up: Bool, e: Int64, done: @escaping (Double?) -> Void) {
+        let fs = eng.fs
+        let until = Date(timeIntervalSinceNow: 1.0)
+        func step() {
+            q.asyncAfter(deadline: .now() + 0.04) { [weak self] in
+                guard let self else { return }
+                let now = self.eng.now
+                if now > e + Int64(0.08 * fs),
+                   let r = self.eng.detect(up: up, from: e - Int64(0.05 * fs), to: min(now - Int64(0.04 * fs), e + Int64(0.7 * fs))),
+                   r.pos < Double(now) - 0.045 * fs { done(r.pos); return }
+                if Date() > until || now > e + Int64(1.0 * fs) { done(nil); return }
+                step()
+            }
+        }
+        step()
     }
     private func tryCompute() {
         guard let c = cur, let a1 = c.a1, let a2 = c.a2, let dB = c.dB else { return }
         let d = SonarEngine.c / 2 * ((a2 - a1) - dB) / eng.fs + 0.13
-        if d > 0.1 && d < 60 { stats.ok += 1; lastRange[c.peer] = (d, Date()); onRange?(c.peer, d); cur = nil; busy = false }
-        else { finish(ok: false) }
+        if d > 0.05 && d < 60 { stats.ok += 1; lastFail[c.peer] = nil; lastRange[c.peer] = (d, Date()); onRange?(c.peer, max(0.1, d)); cur = nil; busy = false }
+        else { finish(ok: false, why: String(format: "計算結果異常（%.2f m）", d)) }
     }
 
     // MARK: 訊息處理（主執行緒）
@@ -207,24 +227,23 @@ final class SonarLink {
         case "sq": respond(to: from, sid: sid)
         case "sr":
             guard var c = cur, c.sid == sid, c.peer == from else { return }
-            if ((data["ok"] as? NSNumber)?.intValue ?? 0) != 1 { finish(ok: false); return }
+            if ((data["ok"] as? NSNumber)?.intValue ?? 0) != 1 { finish(ok: false, why: (data["why"] as? String).map { "對方無法回應：\($0)" } ?? "對方忙碌或麥克風未啟動"); return }
             let fs = eng.fs
             let e = eng.emit(up: true)
             c.emitted = e; cur = c
             // 找自己的聲波（a1），再輪詢對方的回應聲波（a2）
-            q.asyncAfter(deadline: .now() + 0.12) { [weak self] in
-                guard let self else { return }
-                let r1 = self.eng.detect(up: true, from: e - Int64(0.05 * fs), to: e + Int64(0.4 * fs))
+            _ = fs
+            awaitOwn(up: true, e: e) { [weak self] a1 in
                 DispatchQueue.main.async {
-                    guard var c = self.cur, c.sid == sid else { return }
-                    guard let a1 = r1?.pos else { self.finish(ok: false); return }
+                    guard let self, var c = self.cur, c.sid == sid else { return }
+                    guard let a1 else { self.finish(ok: false, why: "自己的麥克風沒聽到自己的聲波（喇叭被遮住、音量被系統限制或藍牙耳機已連線）"); return }
                     c.a1 = a1; self.cur = c
-                    self.pollResponse(sid: sid, a1: a1, deadline: Date().addingTimeInterval(1.2))
+                    self.pollResponse(sid: sid, a1: a1, deadline: Date().addingTimeInterval(1.5))
                 }
             }
         case "sx":
             guard var c = cur, c.sid == sid, c.peer == from else { return }
-            guard let d = (data["d"] as? NSNumber)?.doubleValue else { finish(ok: false); return }
+            guard let d = (data["d"] as? NSNumber)?.doubleValue else { finish(ok: false, why: (data["why"] as? String).map { "對方：\($0)" } ?? "對方沒聽到我的聲波"); return }
             c.dB = d; cur = c; tryCompute()
         default: break
         }
@@ -242,7 +261,7 @@ final class SonarLink {
             DispatchQueue.main.async {
                 guard var c = self.cur, c.sid == sid else { return }
                 if valid, let r { c.a2 = r.pos; self.cur = c; self.tryCompute(); return }
-                if Date() > deadline { self.finish(ok: false); return }
+                if Date() > deadline { self.finish(ok: false, why: c.dB == nil ? "沒聽到對方的回應聲波" : "沒聽到對方的回應聲波（對方有收到我的）"); return }
                 self.pollResponse(sid: sid, a1: a1, deadline: deadline)
             }
         }
@@ -251,12 +270,14 @@ final class SonarLink {
     // MARK: 回應方（前景、背景皆可）
     private var serving: Int?
     private func respond(to peer: Int, sid: Int) {
-        guard eng.running, !busy, serving == nil else { send?(peer, ["k": "sr", "sid": sid, "ok": 0]); return }
+        guard eng.running, !busy, serving == nil else {
+            send?(peer, ["k": "sr", "sid": sid, "ok": 0, "why": !eng.running ? (eng.error ?? "麥克風未啟動") : "正在與其他人測距"]); return
+        }
         serving = sid
         let fs = eng.fs
         let start = eng.now - Int64(0.06 * fs)
         send?(peer, ["k": "sr", "sid": sid, "ok": 1])
-        let deadline = Date().addingTimeInterval(1.0)
+        let deadline = Date().addingTimeInterval(1.5)
         func poll() {
             q.asyncAfter(deadline: .now() + 0.05) { [weak self] in
                 guard let self else { return }
@@ -266,18 +287,17 @@ final class SonarLink {
                 if let b1 = r?.pos, b1 < Double(now) - 0.045 * fs, from == start || b1 - Double(from) > 0.065 * fs {
                     DispatchQueue.main.async {
                         let e = self.eng.emit(up: false)
-                        self.q.asyncAfter(deadline: .now() + 0.2) {
-                            let b2 = self.eng.detect(up: false, from: e - Int64(0.05 * fs), to: e + Int64(0.4 * fs))?.pos
+                        self.awaitOwn(up: false, e: e) { b2 in
                             DispatchQueue.main.async {
                                 if let b2 { self.send?(peer, ["k": "sx", "sid": sid, "d": b2 - b1]); self.stats.served += 1 }
-                                else { self.send?(peer, ["k": "sx", "sid": sid]) }
+                                else { self.send?(peer, ["k": "sx", "sid": sid, "why": "麥克風沒聽到自己的回應聲波"]) }
                                 self.serving = nil
                             }
                         }
                     }
                     return
                 }
-                if Date() > deadline { DispatchQueue.main.async { self.send?(peer, ["k": "sx", "sid": sid]); self.serving = nil }; return }
+                if Date() > deadline { DispatchQueue.main.async { self.send?(peer, ["k": "sx", "sid": sid, "why": "沒聽到你的聲波"]); self.serving = nil }; return }
                 poll()
             }
         }
