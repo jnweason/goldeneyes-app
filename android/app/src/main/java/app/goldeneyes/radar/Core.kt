@@ -12,7 +12,7 @@ import kotlin.math.*
 
 object Config {
     const val DEFAULT_SERVER = "https://103-17-9-230.sslip.io/goldeneyes/"
-    const val VERSION = "1.5.0"
+    const val VERSION = "1.5.1"
     private lateinit var ctx: Context
     fun init(c: Context) { ctx = c.applicationContext }
     private val sp get() = ctx.getSharedPreferences("ge", Context.MODE_PRIVATE)
@@ -46,14 +46,18 @@ object Config {
 /** 伺服器回應時間統計（最近 20 次同步） */
 object NetStats {
     private val total = ArrayDeque<Double>(); private val srv = ArrayDeque<Double>()
+    private var n = 0
     @Synchronized fun add(ms: Double, s: Double?) {
+        n++; if (n == 1) return          // 第一次含 TLS 握手，不列入
         total.addLast(ms); if (total.size > 20) total.removeFirst()
         if (s != null) { srv.addLast(s); if (srv.size > 20) srv.removeFirst() }
     }
     val avg: Double? @Synchronized get() = if (total.isEmpty()) null else total.average()
+    val median: Double? @Synchronized get() = if (total.isEmpty()) null else total.sorted()[total.size / 2]
+    val srvAvg: Double? @Synchronized get() = if (srv.isEmpty()) null else srv.average()
     @Synchronized fun json(): JSONObject {
         val o = JSONObject(); if (total.isEmpty()) return o
-        o.put("avg", total.average()).put("min", total.min()).put("max", total.max()).put("count", total.size)
+        o.put("avg", total.average()).put("median", total.sorted()[total.size / 2]).put("min", total.min()).put("max", total.max()).put("count", total.size)
         if (srv.isNotEmpty()) o.put("srv", srv.average())
         return o
     }

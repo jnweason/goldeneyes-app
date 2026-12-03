@@ -375,7 +375,7 @@ final class RadarViewController: UIViewController, ARSessionDelegate {
         st.append("人 \(detector.lastCount.person) · 車 \(detector.lastCount.vehicle)")
         if hasLidar { st.append("LiDAR") }
         if thermal.rawValue >= ProcessInfo.ThermalState.serious.rawValue { st.append("🌡降溫模式") }
-        if let ms = NetStats.shared.avg { st.append("伺服器 \(Int(ms)) ms") }
+        if let ms = NetStats.shared.median { st.append("伺服器 \(Int(ms)) ms" + (NetStats.shared.srvAvg.map { "（主機 \(Int($0.rounded())) ms）" } ?? "")) }
         if push.connected { st.append("⚡即時") }
         if !showNearby { st.append("附近清單已隱藏") }
         if SonarEngine.shared.running { st.append("聲波 \(sonar.stats.ok)") }

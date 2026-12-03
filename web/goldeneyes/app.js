@@ -3,7 +3,8 @@
  * 演算法與《系統架構設計書 v2.0》第 3、6 章一致。 */
 (() => {
 'use strict';
-const VER = '1.4.0';
+const VER = '1.5.1';
+const APPV = new URLSearchParams(location.search).get('appv');
 // 原生 App 嵌入模式：index.html?embed=1#t=權杖&p=面板&d=資料
 const EMBED = new URLSearchParams(location.search).get('embed') === '1';
 const HP = new URLSearchParams(location.hash.slice(1));
@@ -616,7 +617,7 @@ async function openMe() {
     </div>
     <div class="card"><div class="li" id="dg"><div class="t"><b>連線診斷</b><span>看不到別人時，用這裡找出原因</span></div><span>›</span></div></div>
     <div class="card"><div class="row"><button class="btn" id="lo">登出</button><button class="btn d" id="da">刪除帳號</button></div>
-    <p class="small">黃金瞳測試版 ${VER} · ${esc(m.email)}</p></div>`;
+    <p class="small">黃金瞳測試版 ${APPV ? `App ${esc(APPV)} · 網站 ${VER}` : VER} · ${esc(m.email)}</p></div>`;
   openSheet(h, 'me');
   $('#sv').onchange = async ev => { try { S.me = await api('update_profile', { is_visible: ev.target.checked ? 1 : 0 }); updVis(); doSync(); } catch (e) { toast(e.message); } };
   $('#sd').onchange = async ev => { try { S.me = await api('update_profile', { allow_dm: ev.target.checked ? 1 : 0 }); toast('已更新'); } catch (e) { toast(e.message); } };
@@ -684,9 +685,9 @@ async function openDiag() {
     const t0 = performance.now(); const d = await api('diag', S.pos ? { lat: S.pos.lat, lon: S.pos.lon } : {}); const one = performance.now() - t0;
     let g = '<div class="card"><b>伺服器</b>';
     const avg = a => a.length ? a.reduce((x, y) => x + y, 0) / a.length : null;
-    const nt = S.native && S.native.net, na = nt ? nt.avg : avg(NET.n), ns = nt ? nt.srv : avg(NET.srv);
-    if (na != null) g += row(na < 300 ? true : na < 800 ? null : false, `伺服器回應時間：平均 ${Math.round(na)} ms`, `${nt ? `App 最近 ${nt.count} 次同步：最快 ${Math.round(nt.min)} ms、最慢 ${Math.round(nt.max)} ms` : `本次診斷 ${Math.round(one)} ms`}${ns != null ? `；其中主機處理約 ${Math.round(ns)} ms，其餘約 ${Math.max(0, Math.round(na - ns))} ms 是網路往返` : ''}。300 ms 以下流暢、800 ms 以上會明顯延遲`);
-    if (EMBED && S.native && S.native.app_ver && d.version && !String(d.version).startsWith(S.native.app_ver)) g += row(false, `網站版本 ${d.version} 與 App ${S.native.app_ver} 不一致`, '請執行「一鍵部署_黃金瞳.bat」更新網站');
+    const nt = S.native && S.native.net, na = nt ? (nt.median ?? nt.avg) : avg(NET.n), ns = nt ? nt.srv : avg(NET.srv);
+    if (na != null) g += row(na < 300 ? true : na < 800 ? null : false, `伺服器回應時間：${nt && nt.median != null ? '中位數' : '平均'} ${Math.round(na)} ms`, `${nt ? `App 最近 ${nt.count} 次同步：最快 ${Math.round(nt.min)} ms、最慢 ${Math.round(nt.max)} ms` : `本次診斷 ${Math.round(one)} ms`}${ns != null ? `；其中主機處理約 ${Math.round(ns)} ms，其餘約 ${Math.max(0, Math.round(na - ns))} ms 是網路往返` : ''}。300 ms 以下流暢、800 ms 以上會明顯延遲`);
+    if (EMBED && S.native && S.native.app_ver && d.version && !String(d.version).startsWith(S.native.app_ver)) g += row(false, `網站版本 ${d.version} 與 App ${S.native.app_ver} 不一致`, '請執行「VPS工具_黃金瞳.bat」選 2 更新網站');
     g += row(!!d.me.is_visible, d.me.is_visible ? `你的雷達已公開（帳號：${d.me.nickname}，ID ${d.me.id}）` : '你目前是隱身', d.me.is_visible ? '' : '隱身時別人看不到你，你也看不到別人');
     g += row(d.me.published ? true : false, d.me.published ? `伺服器有你的位置（${d.me.pos_age} 秒前更新）` : '伺服器上沒有你的位置', d.me.published ? '' : (d.me.in_zone ? `因為你在屏蔽區「${d.me.in_zone}」內` : 'App 需要在前景執行，且已取得 GPS'));
     g += row(d.online_total > 1 ? true : false, `全站目前在線公開：${d.online_total} 人`, d.online_total <= 1 ? '只有你自己在線 → 對方的手機沒有上傳位置：請對方確認已按「允許並開始」、雷達為「探索中」、App 在前景、已取得 GPS，且不在屏蔽區內' : '');

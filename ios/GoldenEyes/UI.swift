@@ -256,7 +256,7 @@ final class WebPanelController: UIViewController, WKScriptMessageHandler, WKNavi
         if !data.isEmpty, let j = try? JSONSerialization.data(withJSONObject: data), let s = String(data: j, encoding: .utf8) {
             frag += "&d=" + (s.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? "")
         }
-        if let url = URL(string: Config.server + "index.html?embed=1&native=ios#" + frag) { web.load(URLRequest(url: url)) }
+        if let url = URL(string: Config.server + "index.html?embed=1&native=ios&appv=" + Config.version + "#" + frag) { web.load(URLRequest(url: url)) }
         isModalInPresentation = panel == "auth"
     }
 
@@ -330,7 +330,7 @@ final class PanelWeb: NSObject, WKScriptMessageHandler, WKNavigationDelegate, WK
         if key == loadedKey && (ready || loading) { return }
         loadedKey = key; ready = false; loading = true
         let bust = version.isEmpty ? String(Int(Date().timeIntervalSince1970)) : version
-        if let url = URL(string: Config.server + "index.html?embed=1&native=ios&v=" + bust + "#p=none&t=" + t) {
+        if let url = URL(string: Config.server + "index.html?embed=1&native=ios&appv=" + Config.version + "&v=" + bust + "#p=none&t=" + t) {
             // 主網頁不使用手機暫存（避免載到舊版），程式與圖檔仍走快取
             web.load(URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 20))
         }

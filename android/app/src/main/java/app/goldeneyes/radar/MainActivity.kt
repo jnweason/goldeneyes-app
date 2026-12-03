@@ -255,7 +255,7 @@ class MainActivity : AppCompatActivity() {
         det?.error?.let { st += it }
         if (thermal >= 2) st += "🌡降溫模式"
         uwb.lastError?.let { st += it }
-        NetStats.avg?.let { st += "伺服器 ${it.roundToInt()} ms" }
+        NetStats.median?.let { st += "伺服器 ${it.roundToInt()} ms" + (NetStats.srvAvg?.let { s -> "（主機 ${s.roundToInt()} ms）" } ?: "") }
         if (push.connected) st += "⚡即時"
         if (!Config.showNearby) st += "附近清單已隱藏"
         syncError?.let { st += "同步失敗：$it" }

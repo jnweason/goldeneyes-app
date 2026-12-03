@@ -71,7 +71,7 @@ function register() {
     $birth = str_in('birth_date', 10);
     if (!age_ok($birth)) fail('本服務僅限年滿 18 歲使用');
     if (one('SELECT id FROM users WHERE email = ?', [$email])) fail('這個 Email 已經註冊過了');
-    q('INSERT INTO users (email, pass_hash, nickname, birth_date, created_at) VALUES (?,?,?,?,?)',
+    q('INSERT INTO users (email, pass_hash, nickname, birth_date, created_at, is_visible) VALUES (?,?,?,?,?,1)',   // 新帳號預設「探索中」
         [$email, password_hash($pw, PASSWORD_DEFAULT), $nick, $birth, now()]);
     $id = (int)db()->lastInsertId();
     out(['token' => new_session($id), 'me' => me_view(one('SELECT * FROM users WHERE id = ?', [$id]))]);

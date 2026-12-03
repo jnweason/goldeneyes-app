@@ -15,7 +15,7 @@ enum Config {
         get { UserDefaults.standard.string(forKey: "ge.token") }
         set { UserDefaults.standard.set(newValue, forKey: "ge.token") }
     }
-    static let version = "1.5.0"
+    static let version = "1.5.1"
     /// 背景執行（螢幕關閉、使用其他 App 時仍讓附近的人辨識你）：預設允許
     static var bgAllowed: Bool {
         get { UserDefaults.standard.object(forKey: "ge.bg") as? Bool ?? true }
@@ -27,16 +27,20 @@ enum Config {
 final class NetStats {
     static let shared = NetStats()
     private(set) var total: [Double] = [], srv: [Double] = []
+    private var n = 0
     func add(_ ms: Double, _ s: Double?) {
+        n += 1; if n == 1 { return }      // 第一次含 TLS 握手，不列入
         total.append(ms); if total.count > 20 { total.removeFirst() }
         if let s { srv.append(s); if srv.count > 20 { srv.removeFirst() } }
     }
     var avg: Double? { total.isEmpty ? nil : total.reduce(0, +) / Double(total.count) }
     var srvAvg: Double? { srv.isEmpty ? nil : srv.reduce(0, +) / Double(srv.count) }
+    /// 中位數：不受偶發的行動網路喚醒延遲影響
+    var median: Double? { total.isEmpty ? nil : total.sorted()[total.count / 2] }
     var last: Double? { total.last }
     var dict: [String: Any] {
         guard let a = avg else { return [:] }
-        var d: [String: Any] = ["avg": a, "min": total.min() ?? a, "max": total.max() ?? a, "count": total.count]
+        var d: [String: Any] = ["avg": a, "median": median ?? a, "min": total.min() ?? a, "max": total.max() ?? a, "count": total.count]
         if let s = srvAvg { d["srv"] = s }
         return d
     }

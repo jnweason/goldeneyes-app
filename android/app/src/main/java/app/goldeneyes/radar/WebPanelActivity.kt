@@ -81,7 +81,7 @@ class WebPanelActivity : AppCompatActivity() {
         Config.token?.let { if (panel != "auth") frag += "&t=$it" }
         intent.getStringExtra("pos")?.let { frag += "&pos=$it" }
         intent.getStringExtra("data")?.let { frag += "&d=" + URLEncoder.encode(it, "UTF-8").replace("+", "%20") }
-        web.loadUrl(Config.server + "index.html?embed=1&native=android&v=" + Config.VERSION + "#" + frag)
+        web.loadUrl(Config.server + "index.html?embed=1&native=android&appv=" + Config.VERSION + "&v=" + Config.VERSION + "#" + frag)
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() { if (panel == "auth") finishAffinity() else finish() }
         })
