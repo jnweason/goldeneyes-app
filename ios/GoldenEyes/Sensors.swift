@@ -99,20 +99,39 @@ enum GEUUID {
 
 struct BLESighting { var rssi: Double; var dist: Double; var t: Date; var sos: Bool }
 
+/// v1.5.4：藍牙全部在獨立執行緒處理。
+/// 掃描會收到周圍所有藍牙裝置（耳機、手錶、其他手機）每秒上百筆廣播；以前都交給主執行緒，造成按鈕卡頓。
+/// 現在：背景執行緒過濾＋平滑，每 0.2 秒才把整理好的「黃金瞳裝置清單」交給畫面一次。
 final class BLEService: NSObject, CBPeripheralManagerDelegate, CBCentralManagerDelegate {
+    private let q = DispatchQueue(label: "ge.ble", qos: .utility)
     private var peripheral: CBPeripheralManager!
     private var central: CBCentralManager!
-    private(set) var eid: UInt32 = 0
+    private(set) var eid: UInt32 = 0          // 只在 q 上寫
     private(set) var sosActive = false
+    /// 主執行緒讀取用（每 0.2 秒更新一次）
     private(set) var sightings: [UInt32: BLESighting] = [:]
+    private var work: [UInt32: BLESighting] = [:]       // 只在 q 上使用
+    private var timer: DispatchSourceTimer?
+    private var dirty = false
     var txPowerAt1m = -59.0, pathLossN = 2.7
 
     override init() {
         super.init()
-        peripheral = CBPeripheralManager(delegate: self, queue: nil)
-        central = CBCentralManager(delegate: self, queue: nil)
+        peripheral = CBPeripheralManager(delegate: self, queue: q)
+        central = CBCentralManager(delegate: self, queue: q)
+        let t = DispatchSource.makeTimerSource(queue: q)
+        t.schedule(deadline: .now() + 0.2, repeating: 0.2, leeway: .milliseconds(30))
+        t.setEventHandler { [weak self] in
+            guard let self, self.dirty else { return }
+            self.dirty = false
+            let now = Date()
+            self.work = self.work.filter { now.timeIntervalSince($0.value.t) < 10 }
+            let snap = self.work
+            DispatchQueue.main.async { self.sightings = snap }
+        }
+        t.resume(); timer = t
     }
-    func setEid(_ id: UInt32, sos: Bool) { eid = id; sosActive = sos; restart() }
+    func setEid(_ id: UInt32, sos: Bool) { q.async { self.eid = id; self.sosActive = sos; self.restart() } }
     private func restart() {
         guard peripheral.state == .poweredOn else { return }
         peripheral.stopAdvertising()
@@ -126,15 +145,19 @@ final class BLEService: NSObject, CBPeripheralManagerDelegate, CBCentralManagerD
         if c.state == .poweredOn { c.scanForPeripherals(withServices: nil, options: [CBCentralManagerScanOptionAllowDuplicatesKey: true]) }
     }
     func centralManager(_ c: CBCentralManager, didDiscover p: CBPeripheral, advertisementData ad: [String: Any], rssi RSSI: NSNumber) {
+        Perf.shared.count("藍牙事件")
         let r = RSSI.doubleValue; guard r < 0 else { return }
         var uuids = ad[CBAdvertisementDataServiceUUIDsKey] as? [CBUUID] ?? []
         uuids += ad[CBAdvertisementDataOverflowServiceUUIDsKey] as? [CBUUID] ?? []
+        guard !uuids.isEmpty else { return }
         let hasSos = uuids.contains(GEUUID.sos)
         for u in uuids where u != GEUUID.sos {
             guard let id = GEUUID.parse(u), id != eid else { continue }
-            let f = sightings[id].map { 0.7 * $0.rssi + 0.3 * r } ?? r       // RSSI 平滑
-            sightings[id] = BLESighting(rssi: f, dist: pow(10, (txPowerAt1m - f) / (10 * pathLossN)), t: Date(), sos: hasSos)
+            let f = work[id].map { 0.7 * $0.rssi + 0.3 * r } ?? r       // RSSI 平滑
+            work[id] = BLESighting(rssi: f, dist: pow(10, (txPowerAt1m - f) / (10 * pathLossN)), t: Date(), sos: hasSos)
+            dirty = true
         }
     }
-    func prune() { let now = Date(); sightings = sightings.filter { now.timeIntervalSince($0.value.t) < 10 } }
+    /// 清除 10 秒沒收到的裝置（背景執行緒自動處理；保留此函式相容舊呼叫）
+    func prune() { q.async { self.dirty = true } }
 }

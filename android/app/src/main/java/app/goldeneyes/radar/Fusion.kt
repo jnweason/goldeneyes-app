@@ -23,7 +23,7 @@ class FusionEngine {
     private val sonarBind = HashMap<Int, Pair<Int, Long>>()
     private val nearBind = HashMap<String, Pair<Int, Long>>()
     private val smooth = HashMap<String, Triple<Double, Double, Long>>()
-    val lastMethod = HashMap<String, String>()
+    val lastMethod = java.util.concurrent.ConcurrentHashMap<String, String>()   // 背景感知執行緒寫、主執行緒讀
     var serverOffsetMs = 0.0
 
     private fun cls(e: Entity) = if (e.kind == "vehicle") "vehicle" else "person"

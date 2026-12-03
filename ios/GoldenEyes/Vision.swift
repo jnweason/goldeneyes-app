@@ -42,6 +42,8 @@ struct PersonTrack {
 final class PersonDetector {
     private let queue = DispatchQueue(label: "ge.vision", qos: .userInitiated)
     private var busy = false
+    /// 偵測結果交回的執行緒（v1.5.4：交給背景感知執行緒，不再佔用主執行緒）
+    var resultQueue: DispatchQueue = .main
     private var lastRun = 0.0
     private var nextId = 1
     private(set) var tracks: [Int: PersonTrack] = [:]
@@ -138,7 +140,7 @@ final class PersonDetector {
         queue.async { [weak self] in
             guard let self else { return }
             let t0 = CACurrentMediaTime()
-            guard let input = self.makeInput(buffer) else { DispatchQueue.main.async { self.busy = false }; return }
+            guard let input = self.makeInput(buffer) else { self.resultQueue.async { self.busy = false }; return }
             let W = CGFloat(input.w), H = CGFloat(input.h)
             var boxes: [(r: CGRect, cls: String)] = []     // 直立影像像素座標
             var usedMP = false
@@ -188,7 +190,7 @@ final class PersonDetector {
             let fyView = Double(intr[0][0]) / imgW * viewPerImg
             let camPos = simd_float3(camT.columns.3.x, camT.columns.3.y, camT.columns.3.z)
             let lat = (CACurrentMediaTime() - t0) * 1000
-            DispatchQueue.main.async {
+            self.resultQueue.async {
                 self.fyView = fyView
                 self.latencyMs = 0.8 * self.latencyMs + 0.2 * lat
                 self.update(out, fy: fyView, camPos: camPos, frameCam: cam, viewSize: viewSize, captureT: now)

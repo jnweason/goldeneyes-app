@@ -81,7 +81,18 @@ class WebPanelActivity : AppCompatActivity() {
         Config.token?.let { if (panel != "auth") frag += "&t=$it" }
         intent.getStringExtra("pos")?.let { frag += "&pos=$it" }
         intent.getStringExtra("data")?.let { frag += "&d=" + URLEncoder.encode(it, "UTF-8").replace("+", "%20") }
-        web.loadUrl(Config.server + "index.html?embed=1&native=android&appv=" + Config.VERSION + "&v=" + Config.VERSION + "#" + frag)
+        // v1.5.4：優先使用手機內的面板套件（不必等網路下載網頁），沒有才從伺服器載入
+        val bundle = PanelBundle.html(this)
+        if (bundle != null) {
+            val boot = JSONObject().put("appv", Config.VERSION).put("native", "android").put("hash", frag)
+            val i = bundle.indexOf("<head>")
+            val doc = if (i >= 0) bundle.substring(0, i + 6) + "<script>window.GE_BOOT=$boot;</script>" + bundle.substring(i + 6) else bundle
+            Perf.panelSource = "手機內建套件 ${PanelBundle.version(this)}"
+            web.loadDataWithBaseURL(Config.server + "index.html", doc, "text/html", "utf-8", null)
+        } else {
+            Perf.panelSource = "伺服器（手機內套件下載中）"
+            web.loadUrl(Config.server + "index.html?embed=1&native=android&appv=" + Config.VERSION + "&v=" + Config.VERSION + "#" + frag)
+        }
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() { if (panel == "auth") finishAffinity() else finish() }
         })
@@ -89,6 +100,7 @@ class WebPanelActivity : AppCompatActivity() {
 
     override fun onDestroy() { web.destroy(); super.onDestroy() }
     override fun onStart() { super.onStart(); AppState.uiStart(this) }
+    override fun onResume() { super.onResume(); Perf.panelOpened() }
     override fun onStop() { super.onStop(); AppState.uiStop(this) }
 
     inner class Bridge {
@@ -97,6 +109,7 @@ class WebPanelActivity : AppCompatActivity() {
             val m = try { JSONObject(json) } catch (e: Exception) { return }
             runOnUiThread {
                 when (m.optString("type")) {
+                    "ready" -> Perf.panelContent()
                     "close" -> finish()
                     "login" -> { m.optString("token").takeIf { it.isNotEmpty() }?.let { Config.token = it }; finish() }
                     "logout" -> { Config.token = null; Config.sosActive = false; SosService.stop(this@WebPanelActivity); finish() }

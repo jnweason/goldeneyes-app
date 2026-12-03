@@ -118,8 +118,8 @@ class BleSvc(ctx: Context) {
     var txAt1m = -59.0; var n = 2.7
     private val advCb = object : AdvertiseCallback() {}
     private val scanCb = object : ScanCallback() {
-        override fun onScanResult(type: Int, r: ScanResult) { handle(r) }
-        override fun onBatchScanResults(results: MutableList<ScanResult>) { results.forEach { handle(it) } }
+        override fun onScanResult(type: Int, r: ScanResult) { Perf.count("藍牙事件"); handle(r) }
+        override fun onBatchScanResults(results: MutableList<ScanResult>) { Perf.count("藍牙事件", results.size); results.forEach { handle(it) } }
     }
     private fun handle(r: ScanResult) {
         val rec = r.scanRecord ?: return
@@ -139,7 +139,10 @@ class BleSvc(ctx: Context) {
     fun start() {
         try {
             scanner = bt?.bluetoothLeScanner
-            scanner?.startScan(null, ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY).build(), scanCb)
+            // v1.5.4：支援批次的手機每 0.25 秒整批回報一次（周圍藍牙裝置很多時，不再每筆都打擾主執行緒）
+            val b = ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
+            if (bt?.isOffloadedScanBatchingSupported == true) b.setReportDelay(250)
+            scanner?.startScan(null, b.build(), scanCb)
         } catch (_: Exception) {}
     }
     @SuppressLint("MissingPermission")

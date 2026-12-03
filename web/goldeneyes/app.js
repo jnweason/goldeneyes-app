@@ -3,11 +3,14 @@
  * 演算法與《系統架構設計書 v2.0》第 3、6 章一致。 */
 (() => {
 'use strict';
-const VER = '1.5.3';
-const APPV = new URLSearchParams(location.search).get('appv');
+const VER = '1.5.4';
+// v1.5.4：App 面板套件（panel.php）存在手機裡，由 App 以 window.GE_BOOT 傳入參數
+const BOOT = window.GE_BOOT || null;
+const QS = new URLSearchParams(location.search);
+const APPV = BOOT ? BOOT.appv : QS.get('appv');
 // 原生 App 嵌入模式：index.html?embed=1#t=權杖&p=面板&d=資料
-const EMBED = new URLSearchParams(location.search).get('embed') === '1';
-const HP = new URLSearchParams(location.hash.slice(1));
+const EMBED = BOOT ? true : QS.get('embed') === '1';
+const HP = new URLSearchParams(BOOT ? (BOOT.hash || '') : location.hash.slice(1));
 function postNative(msg) {
   try { if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.ge) window.webkit.messageHandlers.ge.postMessage(msg); else if (window.GEAndroid) window.GEAndroid.postMessage(JSON.stringify(msg)); } catch {}
 }
@@ -671,6 +674,7 @@ async function openDiag() {
     (n.rows || []).forEach(r => { h += row(r.ok, r.t, r.s || ''); });
     h += '</div>';
     if (n.peers && n.peers.length) h += '<div class="card"><b>附近用戶的定位方式</b>' + n.peers.map(p => row(p.ok, p.t, p.s || '')).join('') + '</div>';
+    if (n.perf && n.perf.length) h += '<div class="card"><b>效能</b>' + n.perf.map(p => row(p.ok, p.t, p.s || '')).join('') + '</div>';
     $('#dgb').innerHTML = h + '<div class="card">查詢伺服器中…</div>';
   } else {
   h += row(!!S.pos, S.pos ? `GPS 已定位（誤差 ±${Math.round(S.acc)}m）` : '尚未取得 GPS', S.pos ? (S.acc > 30 ? '誤差偏大，室內常見；到窗邊或戶外會改善' : '') : '請確認已允許位置與「精確位置」，否則你的位置不會上傳，別人看不到你');
@@ -1130,7 +1134,7 @@ async function openListen(target) {
 }
 
 // ================= 啟動流程 =================
-if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
+if ('serviceWorker' in navigator && !EMBED) navigator.serviceWorker.register('sw.js').catch(() => {});
 // 原生 App 提供位置（嵌入模式不自行定位）
 window.GE_setPos = (lat, lon, acc, alt, altAcc, heading) => {
   S.pos = { lat, lon }; S.acc = acc || 30; S.alt = alt ?? null; S.altAcc = altAcc ?? null; S.lastFix = Date.now();

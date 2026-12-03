@@ -2,7 +2,7 @@
 // 黃金瞳 GoldenEyes 測試版 — 共用函式（此檔禁止直接以網址存取，見 .htaccess）
 declare(strict_types=1);
 
-const GE_VERSION = '1.5.3';
+const GE_VERSION = '1.5.4';
 define('GE_T0', $_SERVER['REQUEST_TIME_FLOAT'] ?? microtime(true));
 const SCHEMA_VERSION = 4;
 const UWB_RANGE_M = 60;      // 只與這個距離內的人建立 UWB 測距

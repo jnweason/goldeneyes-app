@@ -106,6 +106,9 @@ class MainActivity : AppCompatActivity() {
         ble = AppState.ble ?: BleSvc(applicationContext).also { AppState.ble = it }
         uwb = UwbSvc(this, lifecycleScope)
         buildUi()
+        Perf.start()
+        // 預熱網頁引擎（第一次建立 WebView 約需 0.3–0.5 秒，先在背景做掉，開面板時就不必等）
+        root.post { try { android.webkit.WebView(applicationContext).destroy() } catch (_: Throwable) {} }
     }
 
     override fun onResume() {
@@ -221,6 +224,7 @@ class MainActivity : AppCompatActivity() {
             visible = d.optInt("visible", 0) == 1
             (d.optJSONArray("uwb_inbox") ?: JSONArray()).objects().forEach { uwb.receive(it.optInt("from"), it.optString("kind"), it.optString("payload")) }
             serverVersion = d.optString("version", serverVersion)
+            PanelBundle.update(this@MainActivity, serverVersion)
             fastSync = AppState.entities.any { e -> e.movable && (Geo.distance(loc.latitude, loc.longitude, e.lat, e.lon) < 100 || (e.bleEid?.let { ble.sightings.containsKey(it) } ?: false)) }
             val seen = AppState.entities.filter { e -> e.bleEid?.let { ble.sightings.containsKey(it) } ?: false }.map { it.ref }.toSet()
             uwb.maintain(AppState.entities, seen) { Geo.distance(loc.latitude, loc.longitude, it.lat, it.lon) }
@@ -235,24 +239,49 @@ class MainActivity : AppCompatActivity() {
     }
     private fun evaluateGait() {
         ble.prune()
-        detector?.let { fusion.evaluate(AppState.entities, it, ble.sightings, uwb.readings, location.location) }
+        val ents = AppState.entities; val bl = HashMap(ble.sightings); val uw = HashMap(uwb.readings); val loc = location.location
+        detector?.let { d -> perceptExec.execute { fusion.evaluate(ents, d, bl, uw, loc) } }
     }
+    // v1.5.4 感知執行緒：人物追蹤預測、身分比對、標籤位置在背景算；主執行緒只負責畫
+    private val perceptExec = Executors.newSingleThreadExecutor()
+    @Volatile private var perceptBusy = false
+    private val mainH = android.os.Handler(android.os.Looper.getMainLooper())
 
     // ───────── 每幀 ─────────
     private fun tick() {
         val w = overlay.width; val h = overlay.height
         if (w == 0) return
+        // 上一幀還沒算完：略過這幀（絕不讓主執行緒等）
+        if (perceptBusy) { Perf.count("感知略過"); return }
         val det = detector
         det?.viewW = w; det?.viewH = h; det?.ensureFocal()
         val f = det?.fView?.takeIf { it > 0 } ?: (w / 2.0 / Math.tan(Math.toRadians(32.5)))
-        det?.predict(orient.rot)          // 每幀依手機朝向與目標速度更新框：標籤即時跟隨
         powerTune(det)
-        val tracks = det?.tracks ?: emptyMap()
         // 人、車、裝置、求救一律即時顯示；店家與大樓由「顯示附近」控制
         val shown = if (Config.showNearby) AppState.entities else AppState.entities.filter { it.kind != "merchant" && it.kind != "building" }
-        val (places, near, edges) = fusion.place(shown, w, h, f, orient.rot, tracks, uwb.readings, ble.sightings, location.location, Config.flipAzimuth, sonarRanges)
+        val rot = orient.rot?.clone(); val uw = HashMap(uwb.readings); val bl = HashMap(ble.sightings); val loc = location.location
+        val flip = Config.flipAzimuth; val sr = HashMap(sonarRanges); val boxes = Config.showBoxes
+        perceptBusy = true
+        perceptExec.execute {
+            val t0 = System.nanoTime()
+            det?.predict(rot)          // 每幀依手機朝向與目標速度更新框：標籤即時跟隨
+            val tracks = det?.tracks ?: emptyMap()
+            val res = fusion.place(shown, w, h, f, rot, tracks, uw, bl, loc, flip, sr)
+            val bx = if (boxes) tracks.values.map { RectF(it.rect) to it.cls } else emptyList()
+            Perf.time("感知運算", (System.nanoTime() - t0) / 1e6)
+            mainH.post {
+                perceptBusy = false
+                if (!started) return@post
+                val t1 = System.nanoTime(); Perf.section = "畫面更新（標籤）"
+                render(res, bx, det)
+                Perf.section = "閒置"; Perf.time("畫面更新", (System.nanoTime() - t1) / 1e6)
+            }
+        }
+    }
+    private fun render(res: Triple<List<Placement>, List<NearItem>, List<EdgeItem>>, bx: List<Pair<RectF, String>>, det: PersonDetector?) {
+        val (places, near, edges) = res
         overlay.debug = Config.showBoxes
-        overlay.update(places, if (Config.showBoxes) tracks.values.map { RectF(it.rect) to it.cls } else emptyList())
+        overlay.update(places, bx)
         renderNear(if (Config.showNearby) near else near.filter { it.entity.kind == "sos" })
         renderEdges(if (Config.showNearby) edges else edges.filter { it.entity.kind == "sos" })
         val st = ArrayList<String>()
@@ -275,8 +304,10 @@ class MainActivity : AppCompatActivity() {
         syncError?.let { st += "同步失敗：$it" }
         val s = st.joinToString(" · ")
         if (statusLbl.text != s) statusLbl.text = s
-        statusLbl.background = round(if (syncError != null) Color.argb(220, 229, 57, 53) else Color.argb(140, 0, 0, 0), 10f)
+        val err = syncError != null
+        if (err != lastErrBg) { lastErrBg = err; statusLbl.background = round(if (err) Color.argb(220, 229, 57, 53) else Color.argb(140, 0, 0, 0), 10f) }
     }
+    private var lastErrBg: Boolean? = null
 
     private fun sonarDesc(e: Entity): String {
         val now = System.currentTimeMillis()
@@ -395,6 +426,7 @@ class MainActivity : AppCompatActivity() {
         else -> openPanel("entity", JSONObject().put("entity", e.raw))
     }
     fun openPanel(p: String, data: JSONObject = JSONObject()) {
+        if (android.os.SystemClock.elapsedRealtime() - Perf.tapT > 1000) Perf.tap()
         data.put("entities", JSONArray(AppState.entities.map { it.raw }))
         if (p == "diag") data.put("native", nativeDiag())
         AppState.lastSync.optJSONObject("me")?.let { data.put("me", it) }
@@ -474,6 +506,8 @@ class MainActivity : AppCompatActivity() {
                 text = t; gravity = Gravity.CENTER; textSize = 15f; setTypeface(null, Typeface.BOLD)
                 setTextColor(if (p == "rescue") Color.rgb(255, 138, 128) else Color.WHITE)
                 setOnClickListener { openPanel(p) }
+                // 手指一碰就有回饋（震動＋記錄時間）
+                setOnTouchListener { v, ev -> if (ev.action == MotionEvent.ACTION_DOWN) { Perf.tap(); v.performHapticFeedback(android.view.HapticFeedbackConstants.VIRTUAL_KEY) }; false }
             }
             nav.addView(b, LinearLayout.LayoutParams(0, (60 * dp).toInt(), 1f))
         }
@@ -519,6 +553,6 @@ class MainActivity : AppCompatActivity() {
         }
         rows.put(row(sonarEng.running, if (sonarEng.running) "聲波測距：運作中" else "聲波測距：未啟動", sonarEng.error ?: "成功 ${sonarLink.ok} 次 · 失敗 ${sonarLink.fail} 次 · 替別人回應 ${sonarLink.served} 次 · 背景執行 ${if (Config.bgAllowed) "允許" else "不允許"}"))
         rows.put(row(if (push.connected) true else if (push.unavailable) null else false, if (push.connected) "即時推播：已連線（有人移動會立即更新）" else if (push.unavailable) "即時推播：這台伺服器不支援（共享主機），改用每 1–2 秒同步" else "即時推播：連線中…"))
-        return JSONObject().put("rows", rows).put("peers", peers).put("net", NetStats.json()).put("app_ver", Config.VERSION)
+        return JSONObject().put("rows", rows).put("peers", peers).put("net", NetStats.json()).put("app_ver", Config.VERSION).put("perf", Perf.rows())
     }
 }

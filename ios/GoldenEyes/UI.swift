@@ -195,6 +195,7 @@ final class WebPanelController: UIViewController, WKScriptMessageHandler, WKNavi
     var showNearbyState = false
     private var shared: Bool { panel != "auth" }
     private let nearSwitch = UISwitch()
+    private let loadingView = UIView(), spinner = UIActivityIndicatorView(style: .medium), loadingLbl = UILabel(), retryBtn = UIButton(type: .system)
 
     init(panel: String, data: [String: Any] = [:], location: CLLocation? = nil, heading: Double? = nil) {
         self.panel = panel; self.data = data; self.loc = location; self.heading = heading
@@ -235,9 +236,38 @@ final class WebPanelController: UIViewController, WKScriptMessageHandler, WKNavi
                 bar.addSubview(line)
                 view.addSubview(bar); top = 150
             }
+            web.removeFromSuperview()
             web.frame = CGRect(x: 0, y: top, width: view.bounds.width, height: view.bounds.height - top)
             web.autoresizingMask = [.flexibleWidth, .flexibleHeight]
             view.addSubview(web)
+            // 載入中提示：網頁還沒準備好時顯示，絕不讓使用者看到一片空白
+            loadingView.frame = web.frame; loadingView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+            loadingView.backgroundColor = view.backgroundColor
+            spinner.startAnimating(); spinner.translatesAutoresizingMaskIntoConstraints = false
+            loadingLbl.text = "載入中…"; loadingLbl.font = .systemFont(ofSize: 15); loadingLbl.textColor = UIColor(white: 0.35, alpha: 1)
+            loadingLbl.textAlignment = .center; loadingLbl.numberOfLines = 0; loadingLbl.translatesAutoresizingMaskIntoConstraints = false
+            retryBtn.setTitle("重試", for: .normal); retryBtn.titleLabel?.font = .systemFont(ofSize: 16, weight: .bold); retryBtn.isHidden = true
+            retryBtn.translatesAutoresizingMaskIntoConstraints = false
+            retryBtn.addAction(UIAction { [weak self] _ in self?.retryBtn.isHidden = true; self?.loadingLbl.text = "載入中…"; PanelWeb.shared.retry() }, for: .touchUpInside)
+            [spinner, loadingLbl, retryBtn].forEach { loadingView.addSubview($0) }
+            NSLayoutConstraint.activate([
+                spinner.centerXAnchor.constraint(equalTo: loadingView.centerXAnchor), spinner.topAnchor.constraint(equalTo: loadingView.topAnchor, constant: 120),
+                loadingLbl.topAnchor.constraint(equalTo: spinner.bottomAnchor, constant: 12), loadingLbl.leadingAnchor.constraint(equalTo: loadingView.leadingAnchor, constant: 24), loadingLbl.trailingAnchor.constraint(equalTo: loadingView.trailingAnchor, constant: -24),
+                retryBtn.topAnchor.constraint(equalTo: loadingLbl.bottomAnchor, constant: 12), retryBtn.centerXAnchor.constraint(equalTo: loadingView.centerXAnchor),
+            ])
+            view.addSubview(loadingView)
+            loadingView.isHidden = pw.ready
+            pw.onReady = { [weak self] in self?.loadingView.isHidden = true }
+            pw.onState = { [weak self] msg in
+                guard let self else { return }
+                self.loadingView.isHidden = false; self.loadingLbl.text = msg
+                self.retryBtn.isHidden = !msg.contains("重試")
+            }
+            // 4 秒還沒好：顯示重試按鈕
+            DispatchQueue.main.asyncAfter(deadline: .now() + 4) { [weak self] in
+                guard let self, !self.loadingView.isHidden else { return }
+                self.loadingLbl.text = "網路較慢，仍在載入…"; self.retryBtn.isHidden = false
+            }
             pw.open(panel: panel, data: data, loc: loc)
             return
         }
@@ -262,7 +292,16 @@ final class WebPanelController: UIViewController, WKScriptMessageHandler, WKNavi
 
     override func viewDidDisappear(_ animated: Bool) {
         super.viewDidDisappear(animated)
-        if shared, PanelWeb.shared.host === self { PanelWeb.shared.hide() }
+        if shared, PanelWeb.shared.host === self {
+            PanelWeb.shared.hide()
+            PanelWeb.shared.onReady = nil; PanelWeb.shared.onState = nil
+            PanelWeb.shared.host = nil
+            PanelWeb.shared.park()            // 網頁放回雷達畫面底層，保持活著
+        }
+    }
+    override func viewDidAppear(_ animated: Bool) {
+        super.viewDidAppear(animated)
+        Perf.shared.panelOpened()
     }
 
     func userContentController(_ c: WKUserContentController, didReceive message: WKScriptMessage) {
@@ -298,44 +337,135 @@ final class WebPanelController: UIViewController, WKScriptMessageHandler, WKNavi
         decisionHandler(.grant)
     }
 }
-/// 預載、共用的面板網頁：App 啟動時載入一次，之後每個按鈕只呼叫 GE_open（毫秒級）
+/// 預載、共用的面板網頁（v1.5.4 改為「手機內建面板套件」）
+/// - 面板套件 panel.php（網頁＋樣式＋程式合成單一檔案）下載後存在手機，開面板直接讀手機裡的檔案，不必等網路
+/// - 網站版本更新時在背景自動下載新套件，下次面板關閉時換上
+/// - 網頁一直放在畫面階層裡（被相機畫面蓋住、使用者看不到），避免 iOS 把畫面外的網頁暫停而載入卡住
+/// - 開面板前先確認網頁還活著；沒回應就立即用手機裡的套件重新載入（幾十毫秒）
 final class PanelWeb: NSObject, WKScriptMessageHandler, WKNavigationDelegate, WKUIDelegate {
     static let shared = PanelWeb()
     let web: WKWebView
     weak var host: WebPanelController?
     private(set) var ready = false
-    private var loadedKey = ""
     private var pending: String?
     private var loading = false
+    private var loadT: CFTimeInterval = 0
+    private var loadedVersion = ""          // 目前網頁載入的套件版本
+    private var serverVersion = ""
+    private var downloading = false
+    private var needReload = false
+    private weak var parkView: UIView?
+    var onReady: (() -> Void)?
+    var onState: ((String) -> Void)?
+
+    private static var dir: URL {
+        let d = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("panel", isDirectory: true)
+        try? FileManager.default.createDirectory(at: d, withIntermediateDirectories: true)
+        return d
+    }
+    private static var file: URL { dir.appendingPathComponent("panel.html") }
+    private static var cachedVersion: String {
+        get { UserDefaults.standard.string(forKey: "ge.panelVer") ?? "" }
+        set { UserDefaults.standard.set(newValue, forKey: "ge.panelVer") }
+    }
+    private static var cachedServer: String {
+        get { UserDefaults.standard.string(forKey: "ge.panelSrv") ?? "" }
+        set { UserDefaults.standard.set(newValue, forKey: "ge.panelSrv") }
+    }
 
     override init() {
         let cfg = WKWebViewConfiguration()
         cfg.allowsInlineMediaPlayback = true
         cfg.mediaTypesRequiringUserActionForPlayback = []
         cfg.websiteDataStore = .default()
-        web = WKWebView(frame: CGRect(x: 0, y: 0, width: 390, height: 844), configuration: cfg)
+        web = WKWebView(frame: UIScreen.main.bounds, configuration: cfg)
         super.init()
         cfg.userContentController.add(WeakHandler(self), name: "ge")
         web.navigationDelegate = self; web.uiDelegate = self
         web.isOpaque = false; web.backgroundColor = UIColor(red: 0.98, green: 0.97, blue: 0.94, alpha: 1)
         web.scrollView.contentInsetAdjustmentBehavior = .never
     }
-    /// 啟動或登入後呼叫：在背景先把網頁載好
-    private var version = ""
-    /// version：伺服器回報的網站版本；網站更新後自動重新載入最新網頁
+
+    /// 把網頁放回雷達畫面最底層（使用者看不到，但仍在畫面階層中，iOS 不會暫停它）
+    func park(in v: UIView? = nil) {
+        if let v { parkView = v }
+        guard let pv = parkView, host == nil || host?.viewIfLoaded?.window == nil else { return }
+        if web.superview !== pv {
+            web.removeFromSuperview()
+            web.frame = pv.bounds; web.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+            pv.insertSubview(web, at: 0)
+        }
+        if needReload { needReload = false; loadBundle() }
+    }
+
+    /// 啟動或每次同步後呼叫（version：伺服器網站版本）
     func prepare(version v: String? = nil) {
-        guard let t = Config.token else { return }
-        if let v, !v.isEmpty { version = v }
-        let key = Config.server + "|" + t + "|" + version
-        if key == loadedKey && (ready || loading) { return }
-        loadedKey = key; ready = false; loading = true
-        let bust = version.isEmpty ? String(Int(Date().timeIntervalSince1970)) : version
-        if let url = URL(string: Config.server + "index.html?embed=1&native=ios&appv=" + Config.version + "&v=" + bust + "#p=none&t=" + t) {
-            // 主網頁不使用手機暫存（避免載到舊版），程式與圖檔仍走快取
-            web.load(URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 20))
+        guard Config.token != nil else { return }
+        if let v, !v.isEmpty { serverVersion = v }
+        // 1. 還沒載入：有手機內的套件就立即載入
+        if !ready && !loading {
+            if FileManager.default.fileExists(atPath: PanelWeb.file.path), PanelWeb.cachedServer == Config.server { loadBundle() }
+            else { loadRemote() }
+        }
+        // 2. 伺服器版本與手機內套件不同 → 背景下載新套件
+        if !serverVersion.isEmpty, serverVersion != PanelWeb.cachedVersion || PanelWeb.cachedServer != Config.server { download() }
+    }
+
+    private func bootScript() -> String {
+        let boot: [String: Any] = ["appv": Config.version, "native": "ios", "hash": "p=none&t=" + (Config.token ?? "")]
+        let j = (try? JSONSerialization.data(withJSONObject: boot)).flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
+        return "<script>window.GE_BOOT=" + j + ";</script>"
+    }
+    /// 從手機內的套件載入（不需網路下載網頁本身）
+    private func loadBundle() {
+        guard var html = try? String(contentsOf: PanelWeb.file, encoding: .utf8), let base = URL(string: Config.server) else { loadRemote(); return }
+        if let r = html.range(of: "<head>") { html.insert(contentsOf: bootScript(), at: r.upperBound) } else { html = bootScript() + html }
+        ready = false; loading = true; loadT = CACurrentMediaTime()
+        loadedVersion = PanelWeb.cachedVersion
+        Perf.shared.panelSource = "手機內建套件 \(loadedVersion)"
+        web.loadHTMLString(html, baseURL: base)
+        watchdog()
+    }
+    /// 第一次使用（手機內還沒有套件）：直接從伺服器載入
+    private func loadRemote() {
+        guard let t = Config.token, let url = URL(string: Config.server + "index.html?embed=1&native=ios&appv=" + Config.version + "&v=" + (serverVersion.isEmpty ? String(Int(Date().timeIntervalSince1970)) : serverVersion) + "#p=none&t=" + t) else { return }
+        ready = false; loading = true; loadT = CACurrentMediaTime()
+        Perf.shared.panelSource = "伺服器（手機內套件下載中）"
+        web.load(URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 6))
+        watchdog()
+    }
+    /// 載入超過 6 秒沒完成：重新載入（不再等 20 秒）
+    private func watchdog() {
+        let t = loadT
+        DispatchQueue.main.asyncAfter(deadline: .now() + 6) { [weak self] in
+            guard let self, self.loading, self.loadT == t else { return }
+            self.loading = false
+            self.onState?("面板載入逾時，重新載入中…")
+            if FileManager.default.fileExists(atPath: PanelWeb.file.path) { self.loadBundle() } else { self.loadRemote() }
         }
     }
-    func reset() { loadedKey = ""; ready = false; loading = false; pending = nil; web.loadHTMLString("", baseURL: nil) }
+    private func download() {
+        guard !downloading, let url = URL(string: Config.server + "panel.php?v=" + serverVersion) else { return }
+        downloading = true
+        let srv = Config.server
+        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
+        req.setValue(Config.version, forHTTPHeaderField: "X-GE-App")
+        URLSession.shared.dataTask(with: req) { [weak self] data, resp, _ in
+            let http = resp as? HTTPURLResponse
+            let ver = http?.value(forHTTPHeaderField: "X-GE-Version") ?? ""
+            let ok = http?.statusCode == 200 && !ver.isEmpty && (data?.count ?? 0) > 20_000 && String(data: data!.prefix(200), encoding: .utf8)?.contains("<") == true
+            if ok, let data { try? data.write(to: PanelWeb.file, options: .atomic) }
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.downloading = false
+                guard ok else { return }
+                PanelWeb.cachedVersion = ver; PanelWeb.cachedServer = srv
+                // 面板沒開著才換新版；開著就等關閉後（park）再換
+                if self.host?.viewIfLoaded?.window != nil { self.needReload = true } else { self.loadBundle() }
+            }
+        }.resume()
+    }
+    func reset() { ready = false; loading = false; pending = nil; loadedVersion = ""; web.loadHTMLString("", baseURL: nil) }
 
     private func js(_ v: Any) -> String {
         guard JSONSerialization.isValidJSONObject(["v": v]), let d = try? JSONSerialization.data(withJSONObject: ["v": v]), let s = String(data: d, encoding: .utf8) else { return "null" }
@@ -344,9 +474,25 @@ final class PanelWeb: NSObject, WKScriptMessageHandler, WKNavigationDelegate, WK
     func open(panel: String, data: [String: Any], loc: CLLocation?) {
         var code = ""
         if let l = loc { code += "GE_setPos(\(l.coordinate.latitude),\(l.coordinate.longitude),\(Int(l.horizontalAccuracy)),\(l.altitude),\(Int(max(0, l.verticalAccuracy))));" }
-        code += "GE_open(\(js(panel)),\(js(data)));"
-        if ready { web.evaluateJavaScript(code, completionHandler: nil) }
-        else { pending = code; if !loading { loadedKey = ""; prepare() } }
+        code += "GE_open(\(js(panel)),\(js(data)));true"
+        guard ready else {
+            pending = code
+            if !loading { prepare() }
+            return
+        }
+        // 先確認網頁還活著（0.6 秒內沒回應 → 立即重載手機內的套件）
+        var answered = false
+        web.evaluateJavaScript(code) { [weak self] r, err in
+            answered = true
+            if err == nil { Perf.shared.panelContent() } else { self?.recover(code) }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in if !answered { self?.recover(code) } }
+    }
+    private func recover(_ code: String) {
+        guard ready else { return }
+        ready = false; pending = code
+        onState?("面板重新載入中…")
+        if FileManager.default.fileExists(atPath: PanelWeb.file.path) { loadBundle() } else { loadRemote() }
     }
     func hide() { if ready { web.evaluateJavaScript("window.GE_hide && GE_hide()", completionHandler: nil) } }
 
@@ -354,14 +500,24 @@ final class PanelWeb: NSObject, WKScriptMessageHandler, WKNavigationDelegate, WK
         guard let m = message.body as? [String: Any] else { return }
         if (m["type"] as? String) == "ready" {
             ready = true; loading = false
-            if let p = pending { pending = nil; web.evaluateJavaScript(p, completionHandler: nil) }
+            Perf.shared.time("面板網頁載入", (CACurrentMediaTime() - loadT) * 1000)
+            if let p = pending {
+                pending = nil
+                web.evaluateJavaScript(p) { _, _ in Perf.shared.panelContent() }
+            }
+            onReady?()
             return
         }
         host?.handle(m)
     }
-    func webView(_ w: WKWebView, didFail n: WKNavigation!, withError e: Error) { loading = false; loadedKey = "" }
-    func webView(_ w: WKWebView, didFailProvisionalNavigation n: WKNavigation!, withError e: Error) { loading = false; loadedKey = "" }
-    func webViewWebContentProcessDidTerminate(_ w: WKWebView) { ready = false; loading = false; loadedKey = ""; prepare() }
+    func webView(_ w: WKWebView, didFail n: WKNavigation!, withError e: Error) { loadFailed() }
+    func webView(_ w: WKWebView, didFailProvisionalNavigation n: WKNavigation!, withError e: Error) { loadFailed() }
+    private func loadFailed() {
+        loading = false
+        onState?("面板載入失敗，請按「重試」")
+    }
+    func retry() { if FileManager.default.fileExists(atPath: PanelWeb.file.path) { loadBundle() } else { loadRemote() } }
+    func webViewWebContentProcessDidTerminate(_ w: WKWebView) { ready = false; loading = false; retry() }
     func webView(_ w: WKWebView, decidePolicyFor a: WKNavigationAction, decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
         if let u = a.request.url, let s = u.scheme, !["http", "https", "about", "data", "blob"].contains(s) {
             UIApplication.shared.open(u); decisionHandler(.cancel); return
