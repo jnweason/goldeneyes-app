@@ -185,7 +185,11 @@ final class SOSHoldButton: UIView {
 }
 
 // MARK: - 網頁面板（訊息、店家、我的、SOS…沿用網頁介面）
-final class WebPanelController: UIViewController, WKScriptMessageHandler, WKNavigationDelegate, WKUIDelegate {
+/// 面板訊息的接收者（雷達畫面）
+protocol PanelHost: AnyObject { func handle(_ m: [String: Any]) }
+
+/// 登入／註冊畫面（v1.5.5 起其他面板改由雷達畫面內的滑出面板顯示，不再用系統彈出視窗）
+final class WebPanelController: UIViewController, WKScriptMessageHandler, WKNavigationDelegate, WKUIDelegate, PanelHost {
     private let panel: String, data: [String: Any], loc: CLLocation?, heading: Double?
     private var web: WKWebView!
     var onSOS: ((Bool, [String: Any]) -> Void)?
@@ -206,71 +210,6 @@ final class WebPanelController: UIViewController, WKScriptMessageHandler, WKNavi
     override func viewDidLoad() {
         super.viewDidLoad()
         view.backgroundColor = UIColor(red: 0.98, green: 0.97, blue: 0.94, alpha: 1)
-        if shared {
-            // 共用預載的網頁：不必每次重新下載，點按後立即開啟
-            let pw = PanelWeb.shared
-            pw.host = self
-            web = pw.web
-            var top: CGFloat = 0
-            if panel == "me" {
-                // 原生開關：不受網站版本影響，一定看得到
-                let bar = UIView(frame: CGRect(x: 0, y: 0, width: view.bounds.width, height: 150))
-                bar.autoresizingMask = [.flexibleWidth]
-                bar.backgroundColor = UIColor(red: 0.98, green: 0.97, blue: 0.94, alpha: 1)
-                func row(_ title: String, _ sub: String, _ sw: UISwitch, y: CGFloat) {
-                    let t = UILabel(frame: CGRect(x: 18, y: y + 12, width: bar.bounds.width - 100, height: 22)); t.text = title
-                    t.font = .systemFont(ofSize: 17, weight: .bold); t.textColor = UIColor(white: 0.1, alpha: 1); t.autoresizingMask = [.flexibleWidth]
-                    let s = UILabel(frame: CGRect(x: 18, y: y + 35, width: bar.bounds.width - 100, height: 34)); s.text = sub
-                    s.font = .systemFont(ofSize: 12); s.textColor = UIColor(white: 0.4, alpha: 1); s.numberOfLines = 2; s.autoresizingMask = [.flexibleWidth]
-                    sw.onTintColor = UIColor(red: 0.79, green: 0.59, blue: 0.11, alpha: 1)
-                    sw.frame.origin = CGPoint(x: bar.bounds.width - 18 - 51, y: y + 22); sw.autoresizingMask = [.flexibleLeftMargin]
-                    [t, s, sw].forEach { bar.addSubview($0) }
-                }
-                nearSwitch.isOn = showNearbyState
-                nearSwitch.addAction(UIAction { [weak self] _ in guard let me = self else { return }; me.onShowNearby?(me.nearSwitch.isOn) }, for: .valueChanged)
-                row("顯示附近", "附近清單、側邊提示、店家與大樓（人與車一律顯示）", nearSwitch, y: 0)
-                let bgSwitch = UISwitch(); bgSwitch.isOn = Config.bgAllowed
-                bgSwitch.addAction(UIAction { [weak bgSwitch] _ in Config.bgAllowed = bgSwitch?.isOn ?? true }, for: .valueChanged)
-                row("背景執行", "螢幕關閉、手機放口袋或使用其他 App 時，仍讓附近的人準確辨識你（使用聲波測距與定位，較耗電）", bgSwitch, y: 74)
-                let line = UIView(frame: CGRect(x: 0, y: 149, width: bar.bounds.width, height: 1)); line.backgroundColor = UIColor(white: 0.85, alpha: 1); line.autoresizingMask = [.flexibleWidth]
-                bar.addSubview(line)
-                view.addSubview(bar); top = 150
-            }
-            web.removeFromSuperview()
-            web.frame = CGRect(x: 0, y: top, width: view.bounds.width, height: view.bounds.height - top)
-            web.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-            view.addSubview(web)
-            // 載入中提示：網頁還沒準備好時顯示，絕不讓使用者看到一片空白
-            loadingView.frame = web.frame; loadingView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-            loadingView.backgroundColor = view.backgroundColor
-            spinner.startAnimating(); spinner.translatesAutoresizingMaskIntoConstraints = false
-            loadingLbl.text = "載入中…"; loadingLbl.font = .systemFont(ofSize: 15); loadingLbl.textColor = UIColor(white: 0.35, alpha: 1)
-            loadingLbl.textAlignment = .center; loadingLbl.numberOfLines = 0; loadingLbl.translatesAutoresizingMaskIntoConstraints = false
-            retryBtn.setTitle("重試", for: .normal); retryBtn.titleLabel?.font = .systemFont(ofSize: 16, weight: .bold); retryBtn.isHidden = true
-            retryBtn.translatesAutoresizingMaskIntoConstraints = false
-            retryBtn.addAction(UIAction { [weak self] _ in self?.retryBtn.isHidden = true; self?.loadingLbl.text = "載入中…"; PanelWeb.shared.retry() }, for: .touchUpInside)
-            [spinner, loadingLbl, retryBtn].forEach { loadingView.addSubview($0) }
-            NSLayoutConstraint.activate([
-                spinner.centerXAnchor.constraint(equalTo: loadingView.centerXAnchor), spinner.topAnchor.constraint(equalTo: loadingView.topAnchor, constant: 120),
-                loadingLbl.topAnchor.constraint(equalTo: spinner.bottomAnchor, constant: 12), loadingLbl.leadingAnchor.constraint(equalTo: loadingView.leadingAnchor, constant: 24), loadingLbl.trailingAnchor.constraint(equalTo: loadingView.trailingAnchor, constant: -24),
-                retryBtn.topAnchor.constraint(equalTo: loadingLbl.bottomAnchor, constant: 12), retryBtn.centerXAnchor.constraint(equalTo: loadingView.centerXAnchor),
-            ])
-            view.addSubview(loadingView)
-            loadingView.isHidden = pw.ready
-            pw.onReady = { [weak self] in self?.loadingView.isHidden = true }
-            pw.onState = { [weak self] msg in
-                guard let self else { return }
-                self.loadingView.isHidden = false; self.loadingLbl.text = msg
-                self.retryBtn.isHidden = !msg.contains("重試")
-            }
-            // 4 秒還沒好：顯示重試按鈕
-            DispatchQueue.main.asyncAfter(deadline: .now() + 4) { [weak self] in
-                guard let self, !self.loadingView.isHidden else { return }
-                self.loadingLbl.text = "網路較慢，仍在載入…"; self.retryBtn.isHidden = false
-            }
-            pw.open(panel: panel, data: data, loc: loc)
-            return
-        }
         let cfg = WKWebViewConfiguration()
         cfg.allowsInlineMediaPlayback = true
         cfg.mediaTypesRequiringUserActionForPlayback = []
@@ -292,16 +231,6 @@ final class WebPanelController: UIViewController, WKScriptMessageHandler, WKNavi
 
     override func viewDidDisappear(_ animated: Bool) {
         super.viewDidDisappear(animated)
-        if shared, PanelWeb.shared.host === self {
-            PanelWeb.shared.hide()
-            PanelWeb.shared.onReady = nil; PanelWeb.shared.onState = nil
-            PanelWeb.shared.host = nil
-            PanelWeb.shared.park()            // 網頁放回雷達畫面底層，保持活著
-        }
-    }
-    override func viewDidAppear(_ animated: Bool) {
-        super.viewDidAppear(animated)
-        Perf.shared.panelOpened()
     }
 
     func userContentController(_ c: WKUserContentController, didReceive message: WKScriptMessage) {
@@ -345,7 +274,9 @@ final class WebPanelController: UIViewController, WKScriptMessageHandler, WKNavi
 final class PanelWeb: NSObject, WKScriptMessageHandler, WKNavigationDelegate, WKUIDelegate {
     static let shared = PanelWeb()
     let web: WKWebView
-    weak var host: WebPanelController?
+    weak var host: PanelHost?
+    /// 面板目前是否顯示中（顯示中不換新版套件，等關閉再換）
+    var visible = false
     private(set) var ready = false
     private var pending: String?
     private var loading = false
@@ -354,7 +285,6 @@ final class PanelWeb: NSObject, WKScriptMessageHandler, WKNavigationDelegate, WK
     private var serverVersion = ""
     private var downloading = false
     private var needReload = false
-    private weak var parkView: UIView?
     var onReady: (() -> Void)?
     var onState: ((String) -> Void)?
 
@@ -386,15 +316,14 @@ final class PanelWeb: NSObject, WKScriptMessageHandler, WKNavigationDelegate, WK
         web.scrollView.contentInsetAdjustmentBehavior = .never
     }
 
-    /// 把網頁放回雷達畫面最底層（使用者看不到，但仍在畫面階層中，iOS 不會暫停它）
-    func park(in v: UIView? = nil) {
-        if let v { parkView = v }
-        guard let pv = parkView, host == nil || host?.viewIfLoaded?.window == nil else { return }
-        if web.superview !== pv {
-            web.removeFromSuperview()
-            web.frame = pv.bounds; web.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-            pv.insertSubview(web, at: 0)
-        }
+    /// 把網頁固定放在雷達畫面內的面板裡（一直在畫面階層中，iOS 不會暫停它；開關面板不再搬動網頁）
+    func attach(to container: UIView) {
+        if web.superview !== container { web.removeFromSuperview(); container.addSubview(web) }
+    }
+    /// 面板關閉後呼叫：若有新版套件就趁現在換上
+    func panelClosed() {
+        visible = false
+        hide()
         if needReload { needReload = false; loadBundle() }
     }
 
@@ -460,8 +389,8 @@ final class PanelWeb: NSObject, WKScriptMessageHandler, WKNavigationDelegate, WK
                 self.downloading = false
                 guard ok else { return }
                 PanelWeb.cachedVersion = ver; PanelWeb.cachedServer = srv
-                // 面板沒開著才換新版；開著就等關閉後（park）再換
-                if self.host?.viewIfLoaded?.window != nil { self.needReload = true } else { self.loadBundle() }
+                // 面板沒開著才換新版；開著就等關閉後再換
+                if self.visible { self.needReload = true } else { self.loadBundle() }
             }
         }.resume()
     }

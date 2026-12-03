@@ -29,6 +29,7 @@ struct PersonTrack {
     var hist: [(t: Double, y: Double)] = []   // 步態：(本機毫秒, 框中心 y ÷ 框高)
     var depth: Double = 0            // 估計距離（公尺）
     var lidar: Bool = false
+    var metric: Bool = false         // 距離是實測（LiDAR 或地面交點），不是用身高推算
     var hits: Int = 0
     // GE-Track 狀態
     var pos: simd_float3 = .zero     // 框中心在 AR 世界中的位置
@@ -137,6 +138,12 @@ final class PersonDetector {
         let camT = cam.transform
         let intr = cam.intrinsics
         let imgW = Double(cam.imageResolution.width), imgH = Double(cam.imageResolution.height)
+        // v1.5.5 地面高度：ARKit 偵測到的水平面（最低、在手機下方 0.5 m 以上者）＝地板。
+        // 用「腳底 → 地板」的交點算出人物的實際距離（沒有 LiDAR 也有公寸級距離）
+        let camY = camT.columns.3.y
+        let floorPlane: Float? = frame.anchors.compactMap { $0 as? ARPlaneAnchor }
+            .filter { $0.alignment == .horizontal && $0.extent.x * $0.extent.z > 0.25 && $0.transform.columns.3.y < camY - 0.5 }
+            .map { $0.transform.columns.3.y }.min()
         queue.async { [weak self] in
             guard let self else { return }
             let t0 = CACurrentMediaTime()
@@ -176,14 +183,28 @@ final class PersonDetector {
                                                      rawSize: CGSize(width: b.height * 0.25, height: b.width * 0.3))
                 }
                 // 框中心的視線方向（相機座標 → 世界座標）
-                let rc = toRaw(b.midX, b.midY)
-                let px = Float(Double(rc.x) * imgW), py = Float(Double(rc.y) * imgH)
-                let ray = simd_normalize(simd_float3((px - intr[2][0]) / intr[0][0], -(py - intr[2][1]) / intr[1][1], -1))
-                let w4 = camT * simd_float4(ray, 0)
-                let dir = simd_normalize(simd_float3(w4.x, w4.y, w4.z))
+                func worldDir(_ rc: CGPoint) -> simd_float3 {
+                    let px = Float(Double(rc.x) * imgW), py = Float(Double(rc.y) * imgH)
+                    let ray = simd_normalize(simd_float3((px - intr[2][0]) / intr[0][0], -(py - intr[2][1]) / intr[1][1], -1))
+                    let w4 = camT * simd_float4(ray, 0)
+                    return simd_normalize(simd_float3(w4.x, w4.y, w4.z))
+                }
+                let dir = worldDir(toRaw(b.midX, b.midY))
+                // 腳底（框底部中央）視線與地板的交點 → 水平距離。框被畫面切到底部時不使用
+                var floorD: Double? = nil, floorReal = false
+                if b.maxY < 0.97 {
+                    let fd = worldDir(toRaw(b.midX, b.maxY))
+                    let floorH = floorPlane ?? (camY - 1.35)              // 沒偵測到地板：假設手機離地約 1.35 m
+                    if fd.y < (floorPlane != nil ? -0.06 : -0.2), fd.y.isFinite {
+                        let tt = (floorH - camY) / fd.y
+                        let hx = fd.x * tt, hz = fd.z * tt
+                        let hd = Double((hx * hx + hz * hz).squareRoot())
+                        if hd.isFinite, hd > 0.3, hd < 40 { floorD = hd; floorReal = floorPlane != nil }
+                    }
+                }
                 guard dir.x.isFinite, dir.y.isFinite, dir.z.isFinite, r.minX.isFinite, r.minY.isFinite else { continue }
                 out.append(Det(rect: r, cls: cls, lidar: lid, dir: dir,
-                               feat: PersonDetector.feature(input, pb)))
+                               feat: PersonDetector.feature(input, pb), floor: floorD, floorReal: floorReal))
             }
             let p0 = CGPoint(x: 0, y: 0.5).applying(display), p1 = CGPoint(x: 1, y: 0.5).applying(display)
             let viewPerImg = hypot(Double(p1.x - p0.x) * Double(viewSize.width), Double(p1.y - p0.y) * Double(viewSize.height))
@@ -199,7 +220,7 @@ final class PersonDetector {
         }
     }
 
-    struct Det { let rect: CGRect; let cls: String; let lidar: Double?; let dir: simd_float3; let feat: [Float] }
+    struct Det { let rect: CGRect; let cls: String; let lidar: Double?; let dir: simd_float3; let feat: [Float]; var floor: Double? = nil; var floorReal = false }
 
     static func sampleDepth(_ dm: CVPixelBuffer, rawCenter: CGPoint, rawSize: CGSize) -> Double? {
         CVPixelBufferLockBaseAddress(dm, .readOnly); defer { CVPixelBufferUnlockBaseAddress(dm, .readOnly) }
@@ -265,9 +286,12 @@ final class PersonDetector {
             let id: Int
             if let a = assign[i] { id = a } else { id = nextId; nextId += 1 }
             var t = tracks[id] ?? PersonTrack(id: id, cls: d.cls, rect: d.rect, lastSeen: captureT)
-            let dist0 = d.lidar ?? pin
-            t.depth = t.hits == 0 ? dist0 : 0.7 * t.depth + 0.3 * dist0
+            // 距離來源優先順序：LiDAR ＞ 腳底與地板交點 ＞ 身高推算
+            let dist0 = d.lidar ?? d.floor ?? pin
+            let metric = d.lidar != nil || d.floorReal
+            t.depth = t.hits == 0 || metric != t.metric ? dist0 : 0.7 * t.depth + 0.3 * dist0
             t.lidar = d.lidar != nil
+            t.metric = metric
             if !t.depth.isFinite || t.depth <= 0 { t.depth = 3 }
             let meas = camPos + d.dir * Float(min(300, max(0.8, t.depth)))
             if t.hits == 0 { t.pos = meas; t.vel = .zero }

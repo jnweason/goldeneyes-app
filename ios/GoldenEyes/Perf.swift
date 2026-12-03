@@ -5,6 +5,7 @@
 // 結果顯示在「連線診斷 → 效能」
 import Foundation
 import QuartzCore
+import UIKit
 
 final class Perf {
     static let shared = Perf()
@@ -30,9 +31,13 @@ final class Perf {
     private(set) var panelContentMs: Double = -1
     var panelSource = "尚未載入"
 
+    /// App 在前景才計算（背景時系統可能暫停 App，時間會失真）
+    @Atomic var appActive = true
     func start() {
         guard !started else { return }
         started = true
+        NotificationCenter.default.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in self?.appActive = true }
+        NotificationCenter.default.addObserver(forName: UIApplication.willResignActiveNotification, object: nil, queue: .main) { [weak self] _ in self?.appActive = false }
         let t = Thread { [weak self] in self?.watch() }
         t.name = "ge.watchdog"; t.qualityOfService = .utility
         t.start()
@@ -66,7 +71,7 @@ final class Perf {
         }
     }
     private func record(_ ms: Double, _ sec: String) {
-        if ms > 4000 { return }                 // App 被系統暫停（背景）後恢復，不算卡頓
+        if ms > 4000 || !appActive { return }   // App 在背景或被系統暫停後恢復，不算卡頓
         lock.lock(); defer { lock.unlock() }
         stalls += 1
         if ms > maxStallMs { maxStallMs = ms; maxStallSection = sec }
@@ -74,6 +79,7 @@ final class Perf {
     }
     /// 記錄一段工作的耗時（毫秒）
     func time(_ key: String, _ ms: Double) {
+        if !appActive { return }
         lock.lock(); defer { lock.unlock() }
         ema[key] = (ema[key] ?? ms) * 0.9 + ms * 0.1
         peak[key] = max((peak[key] ?? 0) * 0.995, ms)
@@ -99,10 +105,17 @@ final class Perf {
         func f(_ k: String) -> String { ema[k].map { String(format: "%.1f ms（最高 %.0f）", $0, peak[k] ?? $0) } ?? "—" }
         out.append(row((ema["畫面更新"] ?? 0) < 8, "主執行緒每幀：畫面更新 \(f("畫面更新"))", "標籤位置、附近清單、狀態列（目標 8 ms 以下）"))
         out.append(row(nil, "背景感知運算：\(f("感知運算"))", "人物追蹤、身分比對、聲波定位（在背景執行緒，不影響按鈕）"))
-        out.append(row(nil, "同步資料解析：\(f("同步解析"))", "藍牙事件 \(Int(rate["藍牙事件"] ?? 0)) 次/秒（在背景處理）· 掉幀（感知來不及）\(Int(rate["感知略過"] ?? 0)) 次/秒"))
+        out.append(row(nil, "同步資料處理：\(f("同步解析"))（其中 UWB \(f("UWB 維護"))、面板 \(f("面板準備"))）", "藍牙事件 \(Int(rate["藍牙事件"] ?? 0)) 次/秒（在背景處理）· 掉幀（感知來不及）\(Int(rate["感知略過"] ?? 0)) 次/秒"))
         out.append(row(panelOpenMs < 0 ? nil : panelOpenMs < 150,
                        panelOpenMs < 0 ? "面板反應：尚未量測" : String(format: "面板反應：點按 → 出現 %.0f ms · 內容 %@", panelOpenMs, panelContentMs < 0 ? "—" : String(format: "%.0f ms", panelContentMs)),
                        "面板來源：\(panelSource)"))
         return out
     }
+}
+
+/// 簡單的執行緒安全屬性
+@propertyWrapper final class Atomic<T> {
+    private var v: T; private let l = NSLock()
+    init(wrappedValue: T) { v = wrappedValue }
+    var wrappedValue: T { get { l.lock(); defer { l.unlock() }; return v } set { l.lock(); v = newValue; l.unlock() } }
 }

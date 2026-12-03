@@ -4,7 +4,7 @@ import ARKit
 import CoreLocation
 import AVFoundation
 
-final class RadarViewController: UIViewController, ARSessionDelegate {
+final class RadarViewController: UIViewController, ARSessionDelegate, PanelHost {
     // 感測與服務
     private let arView = ARSCNView()
     private let location = LocationService()
@@ -107,7 +107,7 @@ final class RadarViewController: UIViewController, ARSessionDelegate {
         uwb.arSession = arView.session
         detector.resultQueue = perceptQ
         Perf.shared.start()
-        PanelWeb.shared.park(in: view)  // 面板網頁放在雷達畫面最底層（看不到，但保持活著）
+        setupPanelHost()               // 雷達畫面內的滑出面板（網頁固定在裡面，不再搬動）
         PanelWeb.shared.prepare()      // 預載面板網頁（手機內建套件），按鈕可立即開啟
         uwb.onLog = { [weak self] m in self?.toast(m) }
         location.start(); motion.start()
@@ -166,7 +166,7 @@ final class RadarViewController: UIViewController, ARSessionDelegate {
         let nowD = Date()
         let loc = location.location
         // 有面板開著（訊息、店家、我的…）時不主動測距，讓介面保持流暢；仍會回應別人的測距
-        if SonarEngine.shared.running, push.connected, !sonar.busy, presentedViewController == nil, nowD.timeIntervalSince(lastSonarTry) > 0.25 {
+        if SonarEngine.shared.running, push.connected, !sonar.busy, !panelOpen, presentedViewController == nil, nowD.timeIntervalSince(lastSonarTry) > 0.25 {
             let cands = entities.filter { e in
                 guard e.movable, e.platform == "ios" || e.platform == "android" else { return false }
                 if let u = noSonarUntil[e.ref], u > nowD { return false }
@@ -286,6 +286,7 @@ final class RadarViewController: UIViewController, ARSessionDelegate {
         cfg.isCollaborationEnabled = false
         cfg.userFaceTrackingEnabled = false
         cfg.initialWorldMap = nil
+        cfg.planeDetection = [.horizontal]          // 偵測地板：用「腳底與地板交點」算人物實際距離
         // LiDAR 機種（iPhone Pro）：取得畫面深度，人物距離可達公分級
         if ARWorldTrackingConfiguration.supportsFrameSemantics(.smoothedSceneDepth) { cfg.frameSemantics.insert(.smoothedSceneDepth) }
         else if ARWorldTrackingConfiguration.supportsFrameSemantics(.sceneDepth) { cfg.frameSemantics.insert(.sceneDepth) }
@@ -350,6 +351,170 @@ final class RadarViewController: UIViewController, ARSessionDelegate {
         return (pLidarOn, fps)
     }
 
+
+    // MARK: - 滑出面板（v1.5.5）
+    // 以前用系統的彈出視窗（sheet）顯示面板：每次都要把網頁搬進新視窗，系統會等網頁重繪完成才開始動畫，
+    // 網頁忙碌時就出現「點了沒反應好幾秒」。現在面板固定在雷達畫面內，網頁從不搬動，
+    // 點按 → 立即滑出（純原生動畫），內容同時由手機內的面板套件顯示。
+    private let panelHost = UIView(), panelDim = UIView(), panelCard = UIView(), panelGrab = UIView()
+    private let panelLoading = UIView(), panelSpinner = UIActivityIndicatorView(style: .medium), panelLoadLbl = UILabel(), panelRetry = UIButton(type: .system)
+    private var panelOpen = false
+    private var panelBar: UIView?
+    private var panelNearSwitch: UISwitch?
+    private var panelName = ""
+    private static let cream = UIColor(red: 0.98, green: 0.97, blue: 0.94, alpha: 1)
+
+    private func setupPanelHost() {
+        panelHost.frame = view.bounds; panelHost.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        panelHost.isUserInteractionEnabled = false
+        panelDim.frame = panelHost.bounds; panelDim.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        panelDim.backgroundColor = UIColor.black.withAlphaComponent(0.35); panelDim.alpha = 0
+        panelDim.addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(panelDimTapped)))
+        panelCard.backgroundColor = RadarViewController.cream
+        panelCard.layer.cornerRadius = 14; panelCard.layer.maskedCorners = [.layerMinXMinYCorner, .layerMaxXMinYCorner]; panelCard.clipsToBounds = true
+        let bar = UIView(frame: CGRect(x: 0, y: 7, width: 38, height: 5)); bar.backgroundColor = UIColor(white: 0.75, alpha: 1); bar.layer.cornerRadius = 2.5
+        bar.tag = 77; panelGrab.addSubview(bar)
+        panelGrab.backgroundColor = RadarViewController.cream
+        panelGrab.addGestureRecognizer(UIPanGestureRecognizer(target: self, action: #selector(panelPanned(_:))))
+        panelCard.addSubview(panelGrab)
+        PanelWeb.shared.attach(to: panelCard)
+        PanelWeb.shared.host = self
+        // 載入中提示（網頁還沒準備好時）
+        panelLoading.backgroundColor = RadarViewController.cream
+        panelSpinner.startAnimating()
+        panelLoadLbl.font = .systemFont(ofSize: 15); panelLoadLbl.textColor = UIColor(white: 0.35, alpha: 1); panelLoadLbl.textAlignment = .center; panelLoadLbl.numberOfLines = 0
+        panelRetry.setTitle("重試", for: .normal); panelRetry.titleLabel?.font = .systemFont(ofSize: 16, weight: .bold); panelRetry.isHidden = true
+        panelRetry.addAction(UIAction { [weak self] _ in self?.panelRetry.isHidden = true; self?.panelLoadLbl.text = "載入中…"; PanelWeb.shared.retry() }, for: .touchUpInside)
+        [panelSpinner, panelLoadLbl, panelRetry].forEach { panelLoading.addSubview($0) }
+        panelLoading.isHidden = true
+        panelCard.addSubview(panelLoading)
+        panelHost.addSubview(panelDim); panelHost.addSubview(panelCard)
+        view.addSubview(panelHost)
+        PanelWeb.shared.onReady = { [weak self] in self?.panelLoading.isHidden = true }
+        PanelWeb.shared.onState = { [weak self] msg in
+            guard let self, self.panelOpen else { return }
+            self.panelLoading.isHidden = false; self.panelLoadLbl.text = msg; self.panelRetry.isHidden = !msg.contains("重試")
+            self.layoutPanelCard()
+        }
+    }
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        if panelOpen, view.subviews.last !== panelHost { view.bringSubviewToFront(panelHost) }
+        layoutPanelCard()
+    }
+    private var panelCardHeight: CGFloat { view.bounds.height - view.safeAreaInsets.top - 6 }
+    private func layoutPanelCard() {
+        let w = view.bounds.width, h = panelCardHeight
+        guard w > 0, h > 0 else { return }
+        panelCard.bounds = CGRect(x: 0, y: 0, width: w, height: h)
+        panelCard.center = CGPoint(x: w / 2, y: view.safeAreaInsets.top + 6 + h / 2)
+        if !panelOpen && panelCard.layer.animationKeys() == nil { panelCard.transform = CGAffineTransform(translationX: 0, y: h + 40) }
+        panelGrab.frame = CGRect(x: 0, y: 0, width: w, height: 22)
+        panelGrab.viewWithTag(77)?.frame.origin.x = (w - 38) / 2
+        var top: CGFloat = 22
+        if let b = panelBar { b.frame = CGRect(x: 0, y: top, width: w, height: 150); top += 150 }
+        let web = PanelWeb.shared.web
+        if web.superview === panelCard { web.frame = CGRect(x: 0, y: top, width: w, height: h - top) }
+        panelLoading.frame = CGRect(x: 0, y: top, width: w, height: h - top)
+        panelSpinner.frame = CGRect(x: (w - 30) / 2, y: 110, width: 30, height: 30)
+        panelLoadLbl.frame = CGRect(x: 24, y: 148, width: w - 48, height: 44)
+        panelRetry.frame = CGRect(x: (w - 120) / 2, y: 196, width: 120, height: 40)
+    }
+    /// 「我的」面板上方的原生開關（不受網站版本影響，一定看得到）
+    private func makeMeBar() -> UIView {
+        let w = view.bounds.width
+        let bar = UIView(frame: CGRect(x: 0, y: 0, width: w, height: 150))
+        bar.backgroundColor = RadarViewController.cream
+        func row(_ title: String, _ sub: String, _ sw: UISwitch, y: CGFloat) {
+            let t = UILabel(frame: CGRect(x: 18, y: y + 12, width: w - 100, height: 22)); t.text = title
+            t.font = .systemFont(ofSize: 17, weight: .bold); t.textColor = UIColor(white: 0.1, alpha: 1)
+            let s = UILabel(frame: CGRect(x: 18, y: y + 35, width: w - 100, height: 34)); s.text = sub
+            s.font = .systemFont(ofSize: 12); s.textColor = UIColor(white: 0.4, alpha: 1); s.numberOfLines = 2
+            sw.onTintColor = UIColor(red: 0.79, green: 0.59, blue: 0.11, alpha: 1)
+            sw.frame.origin = CGPoint(x: w - 18 - 51, y: y + 22)
+            [t, s, sw].forEach { bar.addSubview($0) }
+        }
+        let ns = UISwitch(); ns.isOn = showNearby
+        ns.addAction(UIAction { [weak self, weak ns] _ in self?.setShowNearby(ns?.isOn ?? false) }, for: .valueChanged)
+        row("顯示附近", "附近清單、側邊提示、店家與大樓（人與車一律顯示）", ns, y: 0)
+        panelNearSwitch = ns
+        let bs = UISwitch(); bs.isOn = Config.bgAllowed
+        bs.addAction(UIAction { [weak bs] _ in Config.bgAllowed = bs?.isOn ?? true }, for: .valueChanged)
+        row("背景執行", "螢幕關閉、手機放口袋或使用其他 App 時，仍讓附近的人準確辨識你（使用聲波測距與定位，較耗電）", bs, y: 74)
+        let line = UIView(frame: CGRect(x: 0, y: 149, width: w, height: 1)); line.backgroundColor = UIColor(white: 0.85, alpha: 1)
+        bar.addSubview(line)
+        return bar
+    }
+    private func setShowNearby(_ on: Bool) {
+        showNearby = on; UserDefaults.standard.set(on, forKey: "ge.showNearby")
+        nearKey = ""; edgeKey = ""
+    }
+    private func showPanel(_ p: String, data: [String: Any]) {
+        panelName = p
+        panelBar?.removeFromSuperview(); panelBar = nil; panelNearSwitch = nil
+        if p == "me" { let b = makeMeBar(); panelCard.addSubview(b); panelBar = b }
+        let pw = PanelWeb.shared
+        pw.visible = true
+        panelLoading.isHidden = pw.ready; panelLoadLbl.text = "載入中…"; panelRetry.isHidden = true
+        panelOpen = true
+        layoutPanelCard()
+        panelCard.bringSubviewToFront(panelLoading)
+        panelHost.isUserInteractionEnabled = true
+        view.bringSubviewToFront(panelHost)
+        UIView.animate(withDuration: 0.3, delay: 0, usingSpringWithDamping: 0.92, initialSpringVelocity: 0,
+                       options: [.allowUserInteraction, .beginFromCurrentState]) {
+            self.panelCard.transform = .identity; self.panelDim.alpha = 1
+        }
+        DispatchQueue.main.async { Perf.shared.panelOpened() }
+        pw.open(panel: p, data: data, loc: location.location)
+        // 4 秒還沒好：顯示重試按鈕
+        DispatchQueue.main.asyncAfter(deadline: .now() + 4) { [weak self] in
+            guard let self, self.panelOpen, !self.panelLoading.isHidden else { return }
+            self.panelLoadLbl.text = "網路較慢，仍在載入…"; self.panelRetry.isHidden = false
+        }
+    }
+    func closePanel() {
+        guard panelOpen else { return }
+        panelOpen = false
+        view.endEditing(true)
+        let h = panelCardHeight
+        UIView.animate(withDuration: 0.22, delay: 0, options: [.curveEaseIn, .beginFromCurrentState, .allowUserInteraction]) {
+            self.panelCard.transform = CGAffineTransform(translationX: 0, y: h + 40); self.panelDim.alpha = 0
+        } completion: { _ in
+            guard !self.panelOpen else { return }
+            self.panelHost.isUserInteractionEnabled = false
+            self.panelBar?.removeFromSuperview(); self.panelBar = nil; self.panelNearSwitch = nil
+            PanelWeb.shared.panelClosed()
+        }
+    }
+    @objc private func panelDimTapped() { closePanel() }
+    @objc private func panelPanned(_ g: UIPanGestureRecognizer) {
+        let ty = max(0, g.translation(in: view).y)
+        switch g.state {
+        case .changed: panelCard.transform = CGAffineTransform(translationX: 0, y: ty)
+        case .ended, .cancelled:
+            if ty > 120 || g.velocity(in: view).y > 900 { closePanel() }
+            else { UIView.animate(withDuration: 0.2) { self.panelCard.transform = .identity } }
+        default: break
+        }
+    }
+    /// 面板網頁送來的訊息
+    func handle(_ m: [String: Any]) {
+        guard let type = m["type"] as? String else { return }
+        switch type {
+        case "close": closePanel()
+        case "login": if let t = m["token"] as? String { Config.token = t }
+        case "logout": closePanel(); (UIApplication.shared.delegate as? AppDelegate)?.logout()
+        case "sos":
+            let active = (m["active"] as? Bool) ?? false
+            if active { sos.start(details: [:], eid: myEid) } else { sos.stop(eid: myEid) }
+        case "sos_details": if let d = m["details"] as? [String: Any] { SOSService.shared.details = d }
+        case "friend", "refresh": doSync()
+        case "show_nearby": let on = (m["on"] as? Bool) ?? false; panelNearSwitch?.setOn(on, animated: true); setShowNearby(on)
+        default: break
+        }
+    }
+
     // MARK: - 同步
     private func doSync() {
         guard !syncing, let loc = location.location, Config.token != nil else { return }
@@ -385,10 +550,12 @@ final class RadarViewController: UIViewController, ARSessionDelegate {
                     if let f = (m["from"] as? NSNumber)?.intValue { self.uwb.receive(from: f, kind: m["kind"] as? String ?? "", payload: m["payload"] as? String ?? "") }
                 }
                 if let v = d["version"] as? String { self.serverVersion = v }
-                PanelWeb.shared.prepare(version: self.serverVersion)
+                Perf.shared.measure("面板準備") { PanelWeb.shared.prepare(version: self.serverVersion) }
                 self.fastSync = self.entities.contains { e in e.movable && (Geo.distance(loc.coordinate.latitude, loc.coordinate.longitude, e.lat, e.lon) < 100 || e.bleEid.map { self.ble.sightings[UInt32(truncatingIfNeeded: $0)] != nil } ?? false) }
+                // 指名掃描附近用戶的藍牙識別碼（背景中的 iPhone 也偵測得到）
+                self.ble.setWatch(Set(self.entities.filter { $0.movable || $0.kind == "sos" }.compactMap { $0.bleEid.map { UInt32(truncatingIfNeeded: $0) } }))
                 let seenBle = Set(self.entities.filter { e in e.bleEid.map { self.ble.sightings[UInt32(truncatingIfNeeded: $0)] != nil } ?? false }.map { $0.ref })
-                self.uwb.maintain(candidates: self.entities, myDistance: { e in Geo.distance(loc.coordinate.latitude, loc.coordinate.longitude, e.lat, e.lon) }, near: seenBle)
+                Perf.shared.measure("UWB 維護") { self.uwb.maintain(candidates: self.entities, myDistance: { e in Geo.distance(loc.coordinate.latitude, loc.coordinate.longitude, e.lat, e.lon) }, near: seenBle) }
                 self.syncError = nil
                 self.updateNotice(d)
                 self.updateVisButton()
@@ -413,7 +580,7 @@ final class RadarViewController: UIViewController, ARSessionDelegate {
     // MARK: - 每幀
     @objc private func tick() {
         // 面板（訊息、店家、救援、我的、⋯）開著時畫面被蓋住：暫停影像辨識與標籤運算，把 CPU 讓給介面
-        if presentedViewController != nil { return }
+        if panelOpen || presentedViewController != nil { return }
         guard let frame = arView.session.currentFrame else { return }
         // 上一幀的感知運算還沒算完：這幀略過（絕不排隊、絕不卡住主執行緒）
         if perceptBusy { Perf.shared.count("感知略過"); return }
@@ -432,7 +599,7 @@ final class RadarViewController: UIViewController, ARSessionDelegate {
             Perf.shared.time("感知運算", (CACurrentMediaTime() - t0) * 1000)
             DispatchQueue.main.async {
                 self.perceptBusy = false
-                guard self.presentedViewController == nil else { return }
+                guard !self.panelOpen, self.presentedViewController == nil else { return }
                 let t1 = CACurrentMediaTime()
                 Perf.shared.section = "畫面更新（標籤）"
                 self.apply(out)
@@ -720,7 +887,11 @@ final class RadarViewController: UIViewController, ARSessionDelegate {
         }
     }
     func openPanel(_ p: String, data: [String: Any] = [:]) {
-        guard presentedViewController == nil else { return }
+        guard presentedViewController == nil, panelHost.superview != nil else { return }
+        if panelOpen {
+            // 面板已開著：直接切換內容（例如從附近清單點另一個人）
+            if p == panelName && p != "entity" && p != "sosd" && p != "building" { return }
+        }
         if CACurrentMediaTime() - Perf.shared.tapT > 1 { Perf.shared.tapT = CACurrentMediaTime() }
         Perf.shared.section = "開啟面板"; defer { Perf.shared.section = "閒置" }
         var d = data
@@ -729,21 +900,7 @@ final class RadarViewController: UIViewController, ARSessionDelegate {
         if p == "diag" { d["native"] = nativeDiag() }
         if let me = lastSync["me"] { d["me"] = me }
         d["show_nearby"] = showNearby
-        let vc = WebPanelController(panel: p, data: d, location: location.location, heading: location.heading)
-        vc.showNearbyState = showNearby
-        vc.onSOS = { [weak self] active, details in
-            guard let s = self else { return }
-            if active { s.sos.start(details: details, eid: s.myEid) } else { s.sos.stop(eid: s.myEid) }
-        }
-        vc.onRefresh = { [weak self] in self?.doSync() }
-        vc.onShowNearby = { [weak self] on in
-            guard let s = self else { return }
-            s.showNearby = on; UserDefaults.standard.set(on, forKey: "ge.showNearby")
-            s.nearKey = ""; s.edgeKey = ""
-        }
-        vc.modalPresentationStyle = .pageSheet
-        if let sheet = vc.sheetPresentationController { sheet.detents = [.large()]; sheet.prefersGrabberVisible = true }
-        present(vc, animated: true)
+        showPanel(p, data: d)
     }
     private func askServer() {
         let a = UIAlertController(title: "伺服器網址", message: "黃金瞳網站的網址（結尾為 /goldeneyes/）", preferredStyle: .alert)

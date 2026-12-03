@@ -133,7 +133,7 @@ final class FusionEngine {
         func findBox(near pt: CGPoint?, cls: String, dist: Double?, gateX: CGFloat, requireUnique: Bool) -> PersonTrack? {
             var c = tracks.values.filter { !claimed.contains($0.id) && $0.cls == cls && $0.hits >= 2 }
             if let pt { c = c.filter { abs($0.rect.midX - pt.x) < gateX + $0.rect.width / 2 } }
-            if let d = dist { c = c.filter { $0.depth <= 0 || abs($0.depth - d) < max(2.5, ($0.lidar ? 0.25 : 0.6) * d) } }
+            if let d = dist { c = c.filter { $0.depth <= 0 || abs($0.depth - d) < ($0.metric ? max(0.6, 0.25 * d) : max(2.5, 0.6 * d)) } }
             if c.isEmpty { return nil }
             if c.count == 1 { return c[0] }
             if requireUnique { return nil }
@@ -143,22 +143,47 @@ final class FusionEngine {
             return abs(s[0].rect.midX - pt.x) * 2 < abs(s[1].rect.midX - pt.x) ? s[0] : nil
         }
         let up = simd_float3(0, 1, 0)
-        /// 近距推定：UWB、聲波方向都還沒有結果時的備援。
-        /// 條件全部成立才貼標籤：對方在 6 m 內（藍牙或聲波距離）、其他近距的黃金瞳用戶明顯更遠（或就在我身上）、
-        /// 畫面中只有一個同類框、框的遠近與距離大致吻合。之後由 UWB／聲波定位接手確認。
-        func nearGuess(_ e: Entity, _ d: Double, _ cls: String) -> PersonTrack? {
-            guard d < 6 else { return nil }
-            for o in entities where o.ref != e.ref && o.movable {
-                if let sv = sonar[o.ref], sv.range < 0.8 { continue }                 // 對方手機就在我身上（例如自己另一支手機）
-                if out.contains(where: { $0.entity.ref == o.ref && $0.method.verified }) { continue }
-                let od: Double? = sonar[o.ref].map { Double($0.range) } ?? o.bleEid.flatMap { ble[UInt32(truncatingIfNeeded: $0)] }.map { $0.dist }
-                if let od, od < max(2 * d, d + 1.5) { return nil }                   // 兩個人都很近、分不出是誰
+        /// 框的距離是否與量到的距離吻合。
+        /// 手機距離是 3D 直線距離、框距離是水平距離（兩支手機高度差約 0.6 m），兩種都比對；
+        /// 框距離是實測（LiDAR／地板交點）時容許誤差小，身高推算時容許誤差大
+        func rangeOK(_ t: PersonTrack, _ r: Double, precise: Bool) -> Bool {
+            guard t.depth > 0 else { return !precise }
+            let horiz = r > 0.65 ? (r * r - 0.36).squareRoot() : r
+            let tol = (t.metric ? 0.45 + 0.15 * r : 0.8 + 0.35 * r) + (precise ? 0 : 0.6 + 0.4 * r)   // 藍牙距離本身誤差大
+            return abs(t.depth - horiz) < tol || abs(t.depth - r) < tol
+        }
+        /// v1.5.5 近距推定（UWB、聲波方向尚未確定時的備援）——寧可不貼，也不能貼錯人：
+        /// 1. 畫面中「距離吻合」的同類框只有一個
+        /// 2. 附近其他黃金瞳用戶都能確定「不是這個框」：
+        ///    有精準距離（聲波／UWB）且與框不吻合、或手機就在我身上；
+        ///    只有藍牙／GPS、不知道精準距離的人 → 無法排除 → 不推定
+        func nearGuess(_ e: Entity, _ d: Double, _ cls: String, precise: Bool) -> PersonTrack? {
+            guard d < 8 else { return nil }
+            var t: PersonTrack? = nil
+            if let b = nearBind[e.id], now - b.t < 2, let t0 = tracks[b.tid], !claimed.contains(t0.id), t0.cls == cls, rangeOK(t0, d, precise: precise) { t = t0 }
+            if t == nil {
+                let c = tracks.values.filter { !claimed.contains($0.id) && $0.cls == cls && $0.hits >= 2 && rangeOK($0, d, precise: precise) }
+                guard c.count == 1 else { return nil }
+                t = c.first
             }
-            if let b = nearBind[e.id], now - b.t < 3, let t0 = tracks[b.tid], !claimed.contains(t0.id), t0.cls == cls { return t0 }
-            let c = tracks.values.filter { !claimed.contains($0.id) && $0.cls == cls && $0.hits >= 2 }
-            guard c.count == 1, let t = c.first else { return nil }
-            if t.depth > 0 && (t.depth > 3 * d + 1.5 || t.depth < d / 3 - 0.5) { return nil }
-            return t
+            guard let box = t else { return nil }
+            for o in entities where o.ref != e.ref && o.movable {
+                if out.contains(where: { $0.entity.ref == o.ref && $0.method.verified }) { continue }
+                let ou: Double? = uwb[o.ref].flatMap { Date().timeIntervalSince($0.t) < 3 ? $0.distance.map(Double.init) : nil }
+                if let pr = ou ?? sonar[o.ref].map({ Double($0.range) }) {
+                    if pr < 0.8 { continue }                                   // 對方手機就在我身上（例如自己另一支手機）
+                    if !rangeOK(box, pr, precise: true) { continue }           // 距離證明對方不是這個框
+                    return nil                                                 // 對方也可能是這個框 → 分不出來
+                }
+                let ob = o.bleEid.flatMap { ble[UInt32(truncatingIfNeeded: $0)] }?.dist
+                let og = myLoc.map { Geo.distance($0.coordinate.latitude, $0.coordinate.longitude, o.lat, o.lon) }
+                if ob != nil || (og ?? 999) < 25 {
+                    // 對方只有藍牙距離：我有精準距離且藍牙距離明顯與框不符時才排除，否則無法分辨
+                    if precise, let ob, !rangeOK(box, ob, precise: false) { continue }
+                    return nil
+                }
+            }
+            return box
         }
         // 處理順序：越可靠的越先（先搶到框）
         let ordered = entities.sorted { a, b in
@@ -210,7 +235,7 @@ final class FusionEngine {
                     put(e, pt, Double(sv.range), .sonar, onBox); continue
                 }
                 // 有聲波距離但方向尚未確定：畫面中唯一且距離吻合的人 → 近距推定；否則不顯示，提示使用者移動手機
-                if let t = nearGuess(e, Double(sv.range), cls) { claimed.insert(t.id); nearBind[e.id] = (t.id, now); put(e, head(t), Double(sv.range), .single, true); continue }
+                if let t = nearGuess(e, Double(sv.range), cls, precise: true) { claimed.insert(t.id); nearBind[e.id] = (t.id, now); put(e, head(t), Double(sv.range), .single, true); continue }
                 near.append(NearItem(entity: e, distance: Double(sv.range), source: "聲波 \(String(format: "%.1f", sv.range))m 定位中")); continue
             }
             // ④ 步態比對（對方正在走路）
@@ -219,7 +244,7 @@ final class FusionEngine {
                 put(e, head(tr), tr.depth > 0 ? tr.depth : gd, .gait, true); continue
             }
             let ble1 = e.bleEid.flatMap { ble[UInt32(truncatingIfNeeded: $0)] }
-            if e.movable, let b = ble1, let t = nearGuess(e, b.dist, cls) {
+            if e.movable, let b = ble1, let t = nearGuess(e, b.dist, cls, precise: false) {
                 claimed.insert(t.id); nearBind[e.id] = (t.id, now); put(e, head(t), t.depth > 0 ? t.depth : b.dist, .single, true); continue
             }
             let sigma = max(5, hypot(myLoc?.horizontalAccuracy ?? 20, e.acc))

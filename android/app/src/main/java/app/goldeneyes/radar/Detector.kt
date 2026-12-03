@@ -200,7 +200,15 @@ class PersonDetector(ctx: Context) {
                 val ov = t.vel
                 t.vel = DoubleArray(3) { (ov[it] + res[it] * 0.25 / dt).coerceIn(-1.5, 1.5) }
             }
-            val dep = if (fView > 0) fView * (if (cls == "person") 1.65 else 1.5) / r.height() else 0.0
+            var dep = if (fView > 0) fView * (if (cls == "person") 1.65 else 1.5) / r.height() else 0.0
+            // v1.5.5：腳底（框底部）的視線往下角度 → 假設手機離地約 1.35 m 算出水平距離（坐著、半身入鏡時比身高推算準）
+            if (r.bottom < viewH * 0.97f) {
+                val fd = toWorld(r.centerX(), r.bottom, rot)
+                if (fd[2] < -0.2) {
+                    val hd = 1.35 * sqrt(max(0.0, 1 - fd[2] * fd[2])) / -fd[2]
+                    if (hd.isFinite() && hd in 0.3..30.0) dep = if (dep > 0) 0.6 * hd + 0.4 * dep else hd
+                }
+            }
             t.depth = if (t.hits == 0) dep else 0.7 * t.depth + 0.3 * dep
             t.w = if (t.hits == 0) r.width() else t.w * 0.5f + r.width() * 0.5f
             t.h = if (t.hits == 0) r.height() else t.h * 0.5f + r.height() * 0.5f

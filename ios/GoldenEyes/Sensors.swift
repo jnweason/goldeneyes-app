@@ -141,8 +141,24 @@ final class BLEService: NSObject, CBPeripheralManagerDelegate, CBCentralManagerD
         if !uuids.isEmpty { peripheral.startAdvertising([CBAdvertisementDataServiceUUIDsKey: uuids]) }
     }
     func peripheralManagerDidUpdateState(_ p: CBPeripheralManager) { restart() }
-    func centralManagerDidUpdateState(_ c: CBCentralManager) {
-        if c.state == .poweredOn { c.scanForPeripherals(withServices: nil, options: [CBCentralManagerScanOptionAllowDuplicatesKey: true]) }
+    func centralManagerDidUpdateState(_ c: CBCentralManager) { if c.state == .poweredOn { rescan() } }
+    /// v1.5.5：指定掃描附近黃金瞳用戶的識別碼。
+    /// iPhone 的 App 在背景（放口袋、使用其他 App）時，藍牙識別碼只放在「溢出區」，
+    /// 只有「指名掃描」才看得到；所以依同步取得的附近用戶清單指名掃描，背景中的手機也能被偵測到。
+    private var watch: Set<UInt32> = []
+    func setWatch(_ ids: Set<UInt32>) {
+        q.async {
+            guard ids != self.watch else { return }
+            self.watch = ids
+            self.rescan()
+        }
+    }
+    private func rescan() {
+        guard central.state == .poweredOn else { return }
+        central.stopScan()
+        // 指名清單＋求救＋Android 服務碼；清單為空時掃描全部
+        let list: [CBUUID]? = watch.isEmpty ? nil : watch.map { GEUUID.make($0) } + [GEUUID.sos, CBUUID(string: "47450000" + GEUUID.suffix)]
+        central.scanForPeripherals(withServices: list, options: [CBCentralManagerScanOptionAllowDuplicatesKey: true])
     }
     func centralManager(_ c: CBCentralManager, didDiscover p: CBPeripheral, advertisementData ad: [String: Any], rssi RSSI: NSNumber) {
         Perf.shared.count("藍牙事件")

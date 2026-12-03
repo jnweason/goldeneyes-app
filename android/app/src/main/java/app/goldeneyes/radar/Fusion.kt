@@ -118,23 +118,42 @@ class FusionEngine {
             return if (abs(s[0].rect.centerX() - pt.x) * 2 < abs(s[1].rect.centerX() - pt.x)) s[0] else null
         }
 
-        /** 近距推定：對方 6 m 內、其他近距用戶明顯更遠、畫面只有一個同類框且遠近吻合 → 貼標籤（UWB／聲波確認前的備援） */
-        fun nearGuess(e: Entity, d: Double, c: String): PersonTrack? {
-            if (d >= 6) return null
+        /** 框的距離是否與量到的距離吻合（手機高度差約 0.6 m；藍牙距離誤差大另外放寬） */
+        fun rangeOK(t: PersonTrack, r: Double, precise: Boolean): Boolean {
+            if (t.depth <= 0) return !precise
+            val horiz = if (r > 0.65) sqrt(r * r - 0.36) else r
+            val tol = 0.8 + 0.35 * r + (if (precise) 0.0 else 0.6 + 0.4 * r)
+            return abs(t.depth - horiz) < tol || abs(t.depth - r) < tol
+        }
+        /** v1.5.5 近距推定：寧可不貼，也不能貼錯人。
+         *  畫面中距離吻合的同類框只有一個，而且附近其他黃金瞳用戶都能確定「不是這個框」才貼 */
+        fun nearGuess(e: Entity, d: Double, c: String, precise: Boolean): PersonTrack? {
+            if (d >= 8) return null
+            var box: PersonTrack? = null
+            nearBind[e.id]?.let { b -> if (now - b.second < 2000) tracks[b.first]?.let { t0 -> if (t0.id !in claimed && t0.cls == c && rangeOK(t0, d, precise)) box = t0 } }
+            if (box == null) {
+                val l = tracks.values.filter { it.id !in claimed && it.cls == c && it.hits >= 2 && rangeOK(it, d, precise) }
+                if (l.size != 1) return null
+                box = l[0]
+            }
+            val bx = box ?: return null
             for (o in entities) {
                 if (o.ref == e.ref || !o.movable) continue
-                val os = sonar[o.ref]?.takeIf { now - it.second < 4000 }?.first
-                if (os != null && os < 0.8) continue                                  // 對方手機就在我身上
                 if (out.any { it.entity.ref == o.ref && it.method.verified }) continue
-                val od = os ?: o.bleEid?.let { ble[it] }?.dist
-                if (od != null && od < max(2 * d, d + 1.5)) return null
+                val pr = uwb[o.ref]?.takeIf { now - it.t < 3000 }?.distance ?: sonar[o.ref]?.takeIf { now - it.second < 4000 }?.first
+                if (pr != null) {
+                    if (pr < 0.8) continue                         // 對方手機就在我身上
+                    if (!rangeOK(bx, pr, true)) continue           // 距離證明對方不是這個框
+                    return null                                    // 對方也可能是這個框 → 分不出來
+                }
+                val ob = o.bleEid?.let { ble[it] }?.dist
+                val og = myLoc?.let { Geo.distance(it.latitude, it.longitude, o.lat, o.lon) }
+                if (ob != null || (og ?: 999.0) < 25) {
+                    if (precise && ob != null && !rangeOK(bx, ob, false)) continue
+                    return null
+                }
             }
-            nearBind[e.id]?.let { b -> if (now - b.second < 3000) tracks[b.first]?.let { t0 -> if (t0.id !in claimed && t0.cls == c) return t0 } }
-            val l = tracks.values.filter { it.id !in claimed && it.cls == c && it.hits >= 2 }
-            if (l.size != 1) return null
-            val t = l[0]
-            if (t.depth > 0 && (t.depth > 3 * d + 1.5 || t.depth < d / 3 - 0.5)) return null
-            return t
+            return bx
         }
 
         val ordered = entities.sortedWith(compareByDescending<Entity> { e -> uwb[e.ref]?.let { r -> now - r.t < 1500 } ?: false }.thenByDescending { e -> gaitBind[e.ref] != null })
@@ -165,10 +184,8 @@ class FusionEngine {
                 val sb = sonarBind[e.ref]
                 val s0 = if (sb != null && now - sb.second < 2500) tracks[sb.first] else null
                 val s1 = if (s0 != null && s0.id !in claimed && (s0.depth <= 0 || abs(s0.depth - rd) < max(1.2, 0.5 * rd))) s0 else null
-                val s2 = s1 ?: tracks.values.filter { it.id !in claimed && it.cls == c && it.hits >= 2 && it.depth > 0 && abs(it.depth - rd) < max(0.8, 0.35 * rd) }.singleOrNull()
-                // 畫面中只有一個同類框、距離 6 m 內：框被畫面切到或姿勢不同時身高推算會偏差，放寬到 0.5–2 倍
-                val s3 = if (s2 == null && rd < 6) tracks.values.filter { it.id !in claimed && it.cls == c && it.hits >= 2 }.singleOrNull() else null
-                val tt = s2 ?: if (s3 != null && (s3.depth <= 0 || s3.depth in rd * 0.5..rd * 2.0)) s3 else null
+                // 距離吻合的唯一框，且附近其他用戶都可排除（v1.5.5：不再「畫面只有一人就貼上」）
+                val tt = s1 ?: nearGuess(e, rd, c, true)
                 if (tt != null) { claimed += tt.id; sonarBind[e.ref] = tt.id to now; put(e, head(tt), rd, PlaceMethod.SONAR); continue }
                 near += NearItem(e, rd, "聲波 ${"%.1f".format(rd)}m 定位中"); continue
             }
@@ -181,7 +198,7 @@ class FusionEngine {
             }
             val b1 = e.bleEid?.let { ble[it] }
             if (e.movable && b1 != null) {
-                val tg = nearGuess(e, b1.dist, c)
+                val tg = nearGuess(e, b1.dist, c, false)
                 if (tg != null) { claimed += tg.id; nearBind[e.id] = tg.id to now; put(e, head(tg), if (tg.depth > 0) tg.depth else b1.dist, PlaceMethod.SINGLE); continue }
             }
             val sigma = max(5.0, hypot((myLoc?.accuracy ?: 20f).toDouble(), e.acc))
