@@ -24,6 +24,11 @@ final class LocationService: NSObject, CLLocationManagerDelegate {
         if CLLocationManager.headingAvailable() { lm.startUpdatingHeading() }
     }
     /// 背景執行（使用者允許時）：螢幕關閉或切到其他 App 仍持續定位，讓附近的人能辨識你
+    /// v1.5.7 省電：背景時降為 10 m 精度、移動 5 m 才更新（前景恢復最高精度）
+    func lowPower(_ on: Bool) {
+        lm.desiredAccuracy = on ? kCLLocationAccuracyNearestTenMeters : kCLLocationAccuracyBest
+        lm.distanceFilter = on ? 5 : kCLDistanceFilterNone
+    }
     func keepAlive(_ on: Bool) {
         lm.allowsBackgroundLocationUpdates = on
         lm.pausesLocationUpdatesAutomatically = !on
@@ -158,7 +163,8 @@ final class BLEService: NSObject, CBPeripheralManagerDelegate, CBCentralManagerD
         central.stopScan()
         // 指名清單＋求救＋Android 服務碼；清單為空時掃描全部
         let list: [CBUUID]? = watch.isEmpty ? nil : watch.map { GEUUID.make($0) } + [GEUUID.sos, CBUUID(string: "47450000" + GEUUID.suffix)]
-        central.scanForPeripherals(withServices: list, options: [CBCentralManagerScanOptionAllowDuplicatesKey: true])
+        // v1.5.7 省電：附近沒有黃金瞳用戶時不需要連續訊號強度，不重複回報（耗電與 CPU 大幅降低）
+        central.scanForPeripherals(withServices: list, options: [CBCentralManagerScanOptionAllowDuplicatesKey: !watch.isEmpty])
     }
     func centralManager(_ c: CBCentralManager, didDiscover p: CBPeripheral, advertisementData ad: [String: Any], rssi RSSI: NSNumber) {
         Perf.shared.count("藍牙事件")

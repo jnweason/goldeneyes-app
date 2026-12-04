@@ -586,3 +586,9 @@ enum CrashLog {
 extension UIViewController {
     var topmost: UIViewController { presentedViewController?.topmost ?? self }
 }
+
+/// 左右留白的標籤（紅色則數徽章用）
+final class PaddedLabel: UILabel {
+    override func drawText(in rect: CGRect) { super.drawText(in: rect.insetBy(dx: 5, dy: 0)) }
+    override var intrinsicContentSize: CGSize { let s = super.intrinsicContentSize; return CGSize(width: s.width + 10, height: s.height) }
+}

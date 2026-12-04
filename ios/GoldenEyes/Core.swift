@@ -15,7 +15,7 @@ enum Config {
         get { UserDefaults.standard.string(forKey: "ge.token") }
         set { UserDefaults.standard.set(newValue, forKey: "ge.token") }
     }
-    static let version = "1.5.6"
+    static let version = "1.5.7"
     /// 背景執行（螢幕關閉、使用其他 App 時仍讓附近的人辨識你）：預設允許
     static var bgAllowed: Bool {
         get { UserDefaults.standard.object(forKey: "ge.bg") as? Bool ?? true }

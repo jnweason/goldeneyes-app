@@ -54,6 +54,7 @@ final class RadarViewController: UIViewController, ARSessionDelegate, PanelHost 
     }
     struct PerceptOut {
         var places: [Placement] = []; var near: [NearItem] = []; var edges: [EdgeItem] = []
+        var wantPlanes = true
         var boxes: [CGRect]? = nil; var counts = (person: 0, vehicle: 0); var hints: [String] = []
         var locSum: [Int: LocSum] = [:]; var wantLidar = false; var fps = 30
     }
@@ -139,13 +140,32 @@ final class RadarViewController: UIViewController, ARSessionDelegate, PanelHost 
     // MARK: - 背景執行
     /// 允許背景執行：螢幕關閉或切到其他 App 時，持續定位、同步、即時推播、回應聲波測距與藍牙信標，讓附近的人能辨識你
     @objc private func appBackground() {
-        if Config.bgAllowed && Config.token != nil { location.keepAlive(true) }
+        if Config.bgAllowed && Config.token != nil { location.keepAlive(true); if !sos.active { location.lowPower(true) } }
         else { stopLoops(); SonarEngine.shared.stop() }
     }
     @objc private func appForeground() {
+        let n = msgCount; msgCount = -1; setUnread(n)
         if !sos.active { location.keepAlive(false) }
+        location.lowPower(false)
         if !loopsOn && view.window != nil && presentedViewController == nil { startLoops() }
-        if !SonarEngine.shared.running { startSonar() }
+        sonarOnDemand()
+    }
+    /// v1.5.7 省電：60 m 內（或藍牙偵測到）有使用手機的黃金瞳用戶時才開麥克風聲波；沒人 30 秒後關閉
+    private var sonarIdleSince: Date?
+    private func sonarOnDemand() {
+        let loc = location.location
+        let need = entities.contains { e in
+            guard e.movable, e.platform == "ios" || e.platform == "android" else { return false }
+            if let id = e.bleEid, ble.sightings[UInt32(truncatingIfNeeded: id)] != nil { return true }
+            return loc.map { Geo.distance($0.coordinate.latitude, $0.coordinate.longitude, e.lat, e.lon) < 60 } ?? false
+        }
+        if need {
+            sonarIdleSince = nil
+            if !SonarEngine.shared.running, loopsOn || Config.bgAllowed { startSonar() }
+        } else {
+            if sonarIdleSince == nil { sonarIdleSince = Date() }
+            if SonarEngine.shared.running, let t = sonarIdleSince, Date().timeIntervalSince(t) > 30 { SonarEngine.shared.stop() }
+        }
     }
     private func startSonar() {
         AVAudioSession.sharedInstance().requestRecordPermission { ok in
@@ -247,7 +267,7 @@ final class RadarViewController: UIViewController, ARSessionDelegate, PanelHost 
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
         if !loopsOn { startLoops() }
-        startSonar()
+        sonarOnDemand()
         if sos.active { openPanel("sos") }
     }
     private func startLoops() {
@@ -259,7 +279,9 @@ final class RadarViewController: UIViewController, ARSessionDelegate, PanelHost 
         // 沒有推播時：附近 100 m 內有人每 1 秒同步，否則每 2 秒
         syncTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
             guard let s = self else { return }
-            let gap: TimeInterval = s.push.connected ? 2.9 : (s.fastSync ? 0.9 : 1.9)
+            // v1.5.7 省電：有即時推播時，附近（200 m）有人或自己在走 → 每 3 秒；附近沒人且靜止 → 每 8 秒（有人靠近時推播會立即喚醒同步）
+            let idle = !s.fastSync && s.motion.walkSpeed < 0.1
+            let gap: TimeInterval = s.push.connected ? (idle ? 7.9 : 2.9) : (s.fastSync ? 0.9 : 1.9)
             if Date().timeIntervalSince(s.lastSyncAt) > gap { s.doSync() }
             // 背景時畫面不更新，改由這裡每 3 秒回報狀態（讓附近的人知道我能不能被測距）
             if s.push.connected, Date().timeIntervalSince(s.lastMoveSent) > 3 {
@@ -304,16 +326,25 @@ final class RadarViewController: UIViewController, ARSessionDelegate, PanelHost 
     private var lidarCapable = false
     private var lidarOn = false
     /// 依附近是否有人切換 LiDAR（不重設 AR 空間）
-    private func setLidar(_ on: Bool) {
-        guard lidarCapable, on != lidarOn, let cfg = arConfig else { return }
-        lidarOn = on
-        if on {
-            if ARWorldTrackingConfiguration.supportsFrameSemantics(.smoothedSceneDepth) { cfg.frameSemantics.insert(.smoothedSceneDepth) }
-            else { cfg.frameSemantics.insert(.sceneDepth) }
-        } else { cfg.frameSemantics = [] }
-        hasLidar = on
-        arView.session.run(cfg)
+    private var planesOn = true
+    /// 調整 AR 設定：LiDAR 只在附近有人時開；地板偵測找到地板後就關（省電），換樓層時再開
+    private func setAR(lidar on: Bool, planes: Bool) {
+        guard let cfg = arConfig else { return }
+        let l = lidarCapable && on
+        guard l != lidarOn || planes != planesOn else { return }
+        if l != lidarOn {
+            lidarOn = l
+            if l {
+                if ARWorldTrackingConfiguration.supportsFrameSemantics(.smoothedSceneDepth) { cfg.frameSemantics.insert(.smoothedSceneDepth) }
+                else { cfg.frameSemantics.insert(.sceneDepth) }
+            } else { cfg.frameSemantics = [] }
+            hasLidar = l
+        }
+        planesOn = planes
+        cfg.planeDetection = planes ? [.horizontal] : []
+        arView.session.run(cfg)          // 不重設：保留已找到的地板與追蹤
     }
+    private func setLidar(_ on: Bool) { setAR(lidar: on, planes: planesOn) }
 
     // MARK: - 省電與降溫
     private var lastPowerCheck = 0.0
@@ -321,7 +352,9 @@ final class RadarViewController: UIViewController, ARSessionDelegate, PanelHost 
     private var camMoving = false
     private var thermal: ProcessInfo.ThermalState { ProcessInfo.processInfo.thermalState }
     /// 感知執行緒：每 0.5 秒依情況調整偵測頻率、LiDAR、畫面更新率（回傳 LiDAR 要不要開、畫面更新率）
-    private func powerTune(_ i: PerceptIn) -> (lidar: Bool, fps: Int) {
+    private var floorFoundY: Float?             // 找到地板時手機的高度（換樓層偵測）
+    private var lastPlanes = true
+    private func powerTune(_ i: PerceptIn) -> (lidar: Bool, fps: Int, planes: Bool) {
         let now = CACurrentMediaTime()
         let T = i.frame.camera.transform
         if let p = lastCamT {
@@ -332,8 +365,17 @@ final class RadarViewController: UIViewController, ARSessionDelegate, PanelHost 
             camMoving = ang > 0.07 || mv > 0.15
         }
         let fps = thermal.rawValue >= ProcessInfo.ThermalState.serious.rawValue ? 24 : 30
-        guard now - lastPowerCheck > 0.5 else { return (pLidarOn, fps) }
+        guard now - lastPowerCheck > 0.5 else { return (pLidarOn, fps, lastPlanes) }
         lastPowerCheck = now; lastCamT = T
+        // 地板：找到 1 m² 以上、在手機下方的水平面後就停止平面偵測；手機高度變化超過 2 m（換樓層）再重新偵測
+        let camY = T.columns.3.y
+        let hasFloor = i.frame.anchors.contains { a in
+            guard let p = a as? ARPlaneAnchor, p.alignment == .horizontal else { return false }
+            return p.extent.x * p.extent.z > 1 && p.transform.columns.3.y < camY - 0.5
+        }
+        if hasFloor, floorFoundY == nil { floorFoundY = camY }
+        if let fy = floorFoundY, abs(camY - fy) > 2 { floorFoundY = nil }
+        lastPlanes = floorFoundY == nil
         let movable = i.entities.filter { $0.movable }
         let dists: [Double] = movable.map { e in
             if let r = i.uwb[e.ref], let d = r.distance { return Double(d) }
@@ -341,8 +383,9 @@ final class RadarViewController: UIViewController, ARSessionDelegate, PanelHost 
             return i.loc.map { Geo.distance($0.coordinate.latitude, $0.coordinate.longitude, e.lat, e.lon) } ?? 999
         }
         let nearest = dists.min() ?? 9999
-        // 偵測頻率：附近沒有黃金瞳用戶就幾乎不偵測；有人移動或手機在動時 10 次/秒，靜止時 5 次/秒
-        var iv: Double = nearest > 400 && !i.showBoxes ? 1.0 : ((detector.anyMoving || camMoving) ? 0.1 : 0.2)
+        // 偵測頻率（v1.5.7 省電）：100 m 內沒有黃金瞳用戶 → 每 1.5 秒一次；
+        // 有人移動或手機在動 → 10 次/秒（追蹤最即時）；都靜止 → 4 次/秒
+        var iv: Double = nearest > 100 && !i.showBoxes ? 1.5 : ((detector.anyMoving || camMoving) ? 0.1 : 0.25)
         switch thermal {
         case .serious: iv *= 2.5
         case .critical: iv *= 5
@@ -350,7 +393,7 @@ final class RadarViewController: UIViewController, ARSessionDelegate, PanelHost 
         }
         detector.interval = iv
         pLidarOn = lidarCapable && nearest < (pLidarOn ? 10 : 8) && thermal.rawValue < ProcessInfo.ThermalState.serious.rawValue
-        return (pLidarOn, fps)
+        return (pLidarOn, fps, lastPlanes)
     }
 
 
@@ -361,6 +404,23 @@ final class RadarViewController: UIViewController, ARSessionDelegate, PanelHost 
     private let panelHost = UIView(), panelDim = UIView(), panelCard = UIView(), panelGrab = UIView()
     private let panelLoading = UIView(), panelSpinner = UIActivityIndicatorView(style: .medium), panelLoadLbl = UILabel(), panelRetry = UIButton(type: .system)
     private var panelOpen = false
+    private let msgDot = UIView(), msgBadge = PaddedLabel()
+    private var msgCount = 0
+    /// 更新【訊息】未讀提示（綠點閃爍＋紅底則數）
+    private func setUnread(_ n: Int) {
+        guard n != msgCount else { return }
+        let more = msgCount >= 0 && n > msgCount
+        msgCount = n
+        msgBadge.isHidden = n <= 0; msgDot.isHidden = n <= 0
+        msgBadge.text = n > 99 ? "99+" : "\(n)"
+        msgDot.layer.removeAllAnimations()
+        if n > 0 {
+            let a = CABasicAnimation(keyPath: "opacity"); a.fromValue = 1; a.toValue = 0.15
+            a.duration = 0.6; a.autoreverses = true; a.repeatCount = .infinity
+            msgDot.layer.add(a, forKey: "blink")
+            if more { UIImpactFeedbackGenerator(style: .light).impactOccurred() }
+        }
+    }
     private var panelBar: UIView?
     private var panelNearSwitch: UISwitch?
     private var panelName = ""
@@ -487,6 +547,7 @@ final class RadarViewController: UIViewController, ARSessionDelegate, PanelHost 
             self.panelHost.isUserInteractionEnabled = false
             self.panelBar?.removeFromSuperview(); self.panelBar = nil; self.panelNearSwitch = nil
             PanelWeb.shared.panelClosed()
+            self.doSync()                       // 看完訊息後立即更新未讀數
         }
     }
     @objc private func panelDimTapped() { closePanel() }
@@ -561,6 +622,8 @@ final class RadarViewController: UIViewController, ARSessionDelegate, PanelHost 
                 self.syncError = nil
                 self.updateNotice(d)
                 self.updateVisButton()
+                self.sonarOnDemand()
+                self.setUnread(((d["unread"] as? NSNumber)?.intValue ?? 0) + ((d["pending"] as? NSNumber)?.intValue ?? 0))
             } catch APIError.unauthorized {
                 (UIApplication.shared.delegate as? AppDelegate)?.logout()
             } catch { self.syncError = error.localizedDescription }
@@ -622,7 +685,7 @@ final class RadarViewController: UIViewController, ARSessionDelegate, PanelHost 
     private func percept(_ i: PerceptIn) -> PerceptOut {
         var o = PerceptOut()
         let tune = powerTune(i)
-        o.wantLidar = tune.lidar; o.fps = tune.fps
+        o.wantLidar = tune.lidar; o.fps = tune.fps; o.wantPlanes = tune.planes
         detector.process(frame: i.frame, viewSize: i.size)
         detector.predict(frame: i.frame, viewSize: i.size)      // 每幀依相機轉動與目標速度更新框：標籤即時跟隨
         if i.runSonar { sonarPercept(i) }
@@ -637,7 +700,7 @@ final class RadarViewController: UIViewController, ARSessionDelegate, PanelHost 
     }
     /// 主執行緒：把感知結果畫到畫面上（只做輕量的畫面更新）
     private func apply(_ o: PerceptOut) {
-        setLidar(o.wantLidar)
+        setAR(lidar: o.wantLidar, planes: o.wantPlanes)
         if link?.preferredFramesPerSecond != o.fps { link?.preferredFramesPerSecond = o.fps; arView.preferredFramesPerSecond = o.fps }
         locSum = o.locSum; hints = o.hints; lastCounts = o.counts
         renderBubbles(o.places)
@@ -770,6 +833,21 @@ final class RadarViewController: UIViewController, ARSessionDelegate, PanelHost 
             // 手指一碰就有回饋（震動＋記錄時間），不必等放開
             b.addAction(UIAction { _ in Perf.shared.tapT = CACurrentMediaTime(); UISelectionFeedbackGenerator().selectionChanged() }, for: .touchDown)
             nav.addArrangedSubview(b)
+            if p == "chats", let tl = b.titleLabel {
+                // 新訊息提示：文字左上方綠色閃爍小點、右下方紅底白字則數
+                msgDot.backgroundColor = UIColor(red: 0.13, green: 0.85, blue: 0.4, alpha: 1)
+                msgDot.layer.cornerRadius = 4.5; msgDot.isHidden = true; msgDot.isUserInteractionEnabled = false
+                msgBadge.backgroundColor = UIColor(red: 0.9, green: 0.16, blue: 0.16, alpha: 1)
+                msgBadge.textColor = .white; msgBadge.font = .systemFont(ofSize: 11, weight: .bold); msgBadge.textAlignment = .center
+                msgBadge.layer.cornerRadius = 9; msgBadge.clipsToBounds = true; msgBadge.isHidden = true; msgBadge.isUserInteractionEnabled = false
+                [msgDot, msgBadge].forEach { $0.translatesAutoresizingMaskIntoConstraints = false; b.addSubview($0) }
+                NSLayoutConstraint.activate([
+                    msgDot.widthAnchor.constraint(equalToConstant: 9), msgDot.heightAnchor.constraint(equalToConstant: 9),
+                    msgDot.centerXAnchor.constraint(equalTo: tl.leadingAnchor, constant: -3), msgDot.centerYAnchor.constraint(equalTo: tl.topAnchor, constant: 1),
+                    msgBadge.heightAnchor.constraint(equalToConstant: 18), msgBadge.widthAnchor.constraint(greaterThanOrEqualToConstant: 18),
+                    msgBadge.leadingAnchor.constraint(equalTo: tl.trailingAnchor, constant: -2), msgBadge.centerYAnchor.constraint(equalTo: tl.bottomAnchor, constant: 2),
+                ])
+            }
         }
         // SOS：觸碰立即出現擴散波紋與倒數，連續按住 3 秒啟動
         sosBtn.onFire = { [weak self] in self?.openPanel("sos", data: ["start": true]) }

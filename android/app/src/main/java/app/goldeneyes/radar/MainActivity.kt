@@ -74,6 +74,7 @@ class MainActivity : AppCompatActivity() {
     private val sonarRanges = HashMap<Int, Pair<Double, Long>>()
     private val noSonarUntil = HashMap<Int, Long>()
     private val sonarNext = HashMap<Int, Long>()
+    private var sonarIdleSince = 0L
     private val sonarFails = HashMap<Int, Int>()
     private var lastSonarTry = 0L
     private var lastMoveSent = 0L
@@ -142,7 +143,6 @@ class MainActivity : AppCompatActivity() {
     private fun startAll() {
         if (started) return
         started = true
-        if (has(Manifest.permission.RECORD_AUDIO)) sonarEng.start()
         sonarLink.send = { to, data -> push.relay(to, data) }
         sonarLink.onRange = { peer, d -> sonarFails[peer] = 0; sonarRanges[peer] = d to System.currentTimeMillis() }
         sonarLink.onFail = { peer ->
@@ -160,7 +160,8 @@ class MainActivity : AppCompatActivity() {
         loops = lifecycleScope.launch {
             launch { while (isActive) { tick(); delay(33) } }
             // 即時推播連線中：有人移動時立刻同步，定時同步放慢為 3 秒（備援）；沒有推播：附近有人每 1 秒，否則 2 秒
-            launch { while (isActive) { doSync(); delay(if (push.connected) 3000 else if (fastSync) 1000 else 2000) } }
+            // v1.5.7 省電：有即時推播、附近沒人且自己靜止 → 每 8 秒同步（有人靠近時推播會立即喚醒）
+            launch { while (isActive) { doSync(); delay(if (push.connected) (if (!fastSync && motion.walkSpeed < 0.1) 8000 else 3000) else if (fastSync) 1000 else 2000) } }
             launch { while (isActive) { delay(1000); evaluateGait() } }
             launch { while (isActive) { sonarStep(); delay(150) } }
             launch { loadMe(); while (isActive) { refreshEid(); delay(240_000) } }
@@ -226,10 +227,18 @@ class MainActivity : AppCompatActivity() {
             serverVersion = d.optString("version", serverVersion)
             PanelBundle.update(this@MainActivity, serverVersion)
             fastSync = AppState.entities.any { e -> e.movable && (Geo.distance(loc.latitude, loc.longitude, e.lat, e.lon) < 100 || (e.bleEid?.let { ble.sightings.containsKey(it) } ?: false)) }
+            // v1.5.7 省電：60 m 內（或藍牙偵測到）有使用手機的黃金瞳用戶才開麥克風聲波；沒人 30 秒後關閉；附近沒人時藍牙改省電掃描
+            val needSonar = AppState.entities.any { e -> e.movable && (e.platform == "ios" || e.platform == "android") &&
+                ((e.bleEid?.let { ble.sightings.containsKey(it) } ?: false) || Geo.distance(loc.latitude, loc.longitude, e.lat, e.lon) < 60) }
+            val nowMs = System.currentTimeMillis()
+            if (needSonar) { sonarIdleSince = 0L; if (!sonarEng.running && has(Manifest.permission.RECORD_AUDIO)) sonarEng.start() }
+            else { if (sonarIdleSince == 0L) sonarIdleSince = nowMs; if (sonarEng.running && nowMs - sonarIdleSince > 30_000) sonarEng.stop() }
+            ble.setFast(fastSync || needSonar)
             val seen = AppState.entities.filter { e -> e.bleEid?.let { ble.sightings.containsKey(it) } ?: false }.map { it.ref }.toSet()
             uwb.maintain(AppState.entities, seen) { Geo.distance(loc.latitude, loc.longitude, it.lat, it.lon) }
             syncError = null
             updateNotice(d); updateVisButton()
+            setUnread(d.optInt("unread") + d.optInt("pending"))
         } catch (e: ApiException) { if (e.unauthorized) logout() else syncError = e.message }
         catch (e: Exception) { syncError = "網路連線失敗" }
         finally {
@@ -308,6 +317,19 @@ class MainActivity : AppCompatActivity() {
         if (err != lastErrBg) { lastErrBg = err; statusLbl.background = round(if (err) Color.argb(220, 229, 57, 53) else Color.argb(140, 0, 0, 0), 10f) }
     }
     private var lastErrBg: Boolean? = null
+    private var msgDot: View? = null
+    private var msgBadge: TextView? = null
+    private var msgCount = 0
+    /** 更新【訊息】未讀提示（綠點閃爍＋紅底則數） */
+    private fun setUnread(n: Int) {
+        if (n == msgCount) return
+        msgCount = n
+        val dot = msgDot ?: return; val bd = msgBadge ?: return
+        dot.animate().cancel(); dot.clearAnimation()
+        if (n <= 0) { dot.visibility = View.INVISIBLE; bd.visibility = View.INVISIBLE; return }
+        bd.text = if (n > 99) "99+" else n.toString(); bd.visibility = View.VISIBLE; dot.visibility = View.VISIBLE
+        dot.startAnimation(android.view.animation.AlphaAnimation(1f, 0.15f).apply { duration = 600; repeatMode = android.view.animation.Animation.REVERSE; repeatCount = android.view.animation.Animation.INFINITE })
+    }
 
     private fun sonarDesc(e: Entity): String {
         val now = System.currentTimeMillis()
@@ -360,7 +382,8 @@ class MainActivity : AppCompatActivity() {
         val nearest = AppState.entities.filter { it.movable }.minOfOrNull { e ->
             uwb.readings[e.ref]?.distance ?: e.bleEid?.let { ble.sightings[it]?.dist } ?: loc?.let { Geo.distance(it.latitude, it.longitude, e.lat, e.lon) } ?: 999.0
         } ?: 9999.0
-        var iv = if (nearest > 400 && !Config.showBoxes) 1000L else if (det.anyMoving || camMoving) 100L else 200L
+        // v1.5.7 省電：100 m 內沒有黃金瞳用戶 → 每 1.5 秒偵測一次；有人移動或手機在動 → 10 次/秒；都靜止 → 4 次/秒
+        var iv = if (nearest > 100 && !Config.showBoxes) 1500L else if (det.anyMoving || camMoving) 100L else 250L
         val th = thermal
         if (th >= 3) iv *= 5 else if (th >= 2) iv = (iv * 5) / 2
         det.intervalMs = iv
@@ -508,6 +531,23 @@ class MainActivity : AppCompatActivity() {
                 setOnClickListener { openPanel(p) }
                 // 手指一碰就有回饋（震動＋記錄時間）
                 setOnTouchListener { v, ev -> if (ev.action == MotionEvent.ACTION_DOWN) { Perf.tap(); v.performHapticFeedback(android.view.HapticFeedbackConstants.VIRTUAL_KEY) }; false }
+            }
+            if (p == "chats") {
+                // 新訊息提示：文字左上方綠色閃爍小點、右下方紅底白字則數
+                val cell = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER; setOnClickListener { openPanel(p) }
+                    setOnTouchListener { v, ev -> if (ev.action == MotionEvent.ACTION_DOWN) { Perf.tap(); v.performHapticFeedback(android.view.HapticFeedbackConstants.VIRTUAL_KEY) }; false } }
+                msgDot = View(this).apply { background = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(Color.rgb(34, 217, 102)) }; visibility = View.INVISIBLE }
+                cell.addView(msgDot, LinearLayout.LayoutParams((9 * dp).toInt(), (9 * dp).toInt()).apply { gravity = Gravity.TOP; topMargin = (18 * dp).toInt(); rightMargin = (2 * dp).toInt() })
+                b.setOnClickListener(null); b.setOnTouchListener(null); b.isClickable = false
+                cell.addView(b, LinearLayout.LayoutParams(WRAP_CONTENT, MATCH_PARENT))
+                msgBadge = TextView(this).apply {
+                    textSize = 11f; setTypeface(null, Typeface.BOLD); setTextColor(Color.WHITE); gravity = Gravity.CENTER
+                    minWidth = (18 * dp).toInt(); setPadding((5 * dp).toInt(), 0, (5 * dp).toInt(), 0)
+                    background = GradientDrawable().apply { cornerRadius = 9 * dp; setColor(Color.rgb(229, 41, 41)) }; visibility = View.INVISIBLE
+                }
+                cell.addView(msgBadge, LinearLayout.LayoutParams(WRAP_CONTENT, (18 * dp).toInt()).apply { gravity = Gravity.BOTTOM; bottomMargin = (14 * dp).toInt(); leftMargin = (1 * dp).toInt() })
+                nav.addView(cell, LinearLayout.LayoutParams(0, (60 * dp).toInt(), 1f))
+                return@forEach
             }
             nav.addView(b, LinearLayout.LayoutParams(0, (60 * dp).toInt(), 1f))
         }

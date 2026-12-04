@@ -140,7 +140,8 @@ class BleSvc(ctx: Context) {
         try {
             scanner = bt?.bluetoothLeScanner
             // v1.5.4：支援批次的手機每 0.25 秒整批回報一次（周圍藍牙裝置很多時，不再每筆都打擾主執行緒）
-            val b = ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
+            // v1.5.7 省電：附近沒有黃金瞳用戶時用「平衡」掃描模式
+            val b = ScanSettings.Builder().setScanMode(if (fast) ScanSettings.SCAN_MODE_LOW_LATENCY else ScanSettings.SCAN_MODE_BALANCED)
             if (bt?.isOffloadedScanBatchingSupported == true) b.setReportDelay(250)
             scanner?.startScan(null, b.build(), scanCb)
         } catch (_: Exception) {}
@@ -165,6 +166,15 @@ class BleSvc(ctx: Context) {
     }
     @SuppressLint("MissingPermission")
     fun stop() { try { scanner?.stopScan(scanCb); adv?.stopAdvertising(advCb) } catch (_: Exception) {} }
+    private var fast = true
+    /** 附近有黃金瞳用戶 → 低延遲掃描；沒有 → 平衡掃描（省電） */
+    @SuppressLint("MissingPermission")
+    fun setFast(f: Boolean) {
+        if (f == fast) return
+        fast = f
+        try { scanner?.stopScan(scanCb) } catch (_: Exception) {}
+        start()
+    }
     /** 背景時只保留身分廣播（讓別人認得你），停止掃描以省電 */
     @SuppressLint("MissingPermission")
     fun stopScan() { try { scanner?.stopScan(scanCb) } catch (_: Exception) {} }
