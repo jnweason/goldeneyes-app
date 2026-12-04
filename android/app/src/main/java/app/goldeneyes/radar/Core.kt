@@ -12,7 +12,7 @@ import kotlin.math.*
 
 object Config {
     const val DEFAULT_SERVER = "https://103-17-9-230.sslip.io/goldeneyes/"
-    const val VERSION = "1.5.7"
+    const val VERSION = "1.5.8"
     private lateinit var ctx: Context
     fun init(c: Context) { ctx = c.applicationContext }
     private val sp get() = ctx.getSharedPreferences("ge", Context.MODE_PRIVATE)
@@ -204,3 +204,44 @@ object Gait {
 }
 
 fun JSONArray.objects(): List<JSONObject> = (0 until length()).mapNotNull { optJSONObject(it) }
+
+/** v1.5.8 收到新訊息：使用手機預設的通知提示聲與震動（跟隨手機的響鈴／震動／靜音模式） */
+object MsgAlert {
+    private var lastT = 0L
+    fun play(c: android.content.Context) {
+        val now = System.currentTimeMillis()
+        if (now - lastT < 1500) return            // 連續多則只響一次
+        lastT = now
+        val am = c.getSystemService(android.content.Context.AUDIO_SERVICE) as android.media.AudioManager
+        val mode = am.ringerMode
+        if (mode == android.media.AudioManager.RINGER_MODE_NORMAL) {
+            try {
+                val uri = android.media.RingtoneManager.getDefaultUri(android.media.RingtoneManager.TYPE_NOTIFICATION)
+                android.media.RingtoneManager.getRingtone(c.applicationContext, uri)?.apply {
+                    audioAttributes = android.media.AudioAttributes.Builder().setUsage(android.media.AudioAttributes.USAGE_NOTIFICATION_COMMUNICATION_INSTANT)
+                        .setContentType(android.media.AudioAttributes.CONTENT_TYPE_SONIFICATION).build()
+                    play()
+                }
+            } catch (_: Throwable) {}
+        }
+        if (mode != android.media.AudioManager.RINGER_MODE_SILENT) {
+            try {
+                val v = if (android.os.Build.VERSION.SDK_INT >= 31) (c.getSystemService(android.os.VibratorManager::class.java)).defaultVibrator
+                        else @Suppress("DEPRECATION") (c.getSystemService(android.content.Context.VIBRATOR_SERVICE) as android.os.Vibrator)
+                v.vibrate(android.os.VibrationEffect.createWaveform(longArrayOf(0, 180, 120, 180), -1))
+            } catch (_: Throwable) {}
+        }
+    }
+    /** App 在背景：發出系統通知（手機預設通知聲／震動） */
+    fun notify(c: android.content.Context, n: Int) {
+        val nm = c.getSystemService(android.app.NotificationManager::class.java)
+        if (android.os.Build.VERSION.SDK_INT >= 26) nm.createNotificationChannel(android.app.NotificationChannel("msg", "新訊息", android.app.NotificationManager.IMPORTANCE_HIGH))
+        val open = android.app.PendingIntent.getActivity(c, 2, android.content.Intent(c, MainActivity::class.java), android.app.PendingIntent.FLAG_IMMUTABLE)
+        val nt = androidx.core.app.NotificationCompat.Builder(c, "msg").setSmallIcon(android.R.drawable.sym_action_chat)
+            .setContentTitle("黃金瞳").setContentText("你有新訊息（共 $n 則未讀）").setNumber(n)
+            .setPriority(androidx.core.app.NotificationCompat.PRIORITY_HIGH).setDefaults(androidx.core.app.NotificationCompat.DEFAULT_ALL)
+            .setAutoCancel(true).setContentIntent(open).build()
+        try { nm.notify(79, nt) } catch (_: Throwable) {}
+    }
+    fun clear(c: android.content.Context) { try { c.getSystemService(android.app.NotificationManager::class.java).cancel(79) } catch (_: Throwable) {} }
+}

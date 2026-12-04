@@ -34,6 +34,8 @@ import kotlin.math.roundToInt
 object AppState {
     var ble: BleSvc? = null
     var myEid = 0
+    /** 目前未讀訊息數（-1＝尚未取得） */
+    @Volatile var unread = -1
     /** App 畫面（雷達或面板）是否在前景 */
     var fg = false
     private var uiCount = 0
@@ -319,9 +321,13 @@ class MainActivity : AppCompatActivity() {
     private var lastErrBg: Boolean? = null
     private var msgDot: View? = null
     private var msgBadge: TextView? = null
-    private var msgCount = 0
+    private var msgCount = -1          // -1：還不知道（第一次同步不響鈴）
     /** 更新【訊息】未讀提示（綠點閃爍＋紅底則數） */
     private fun setUnread(n: Int) {
+        val prev = AppState.unread
+        if (prev >= 0 && n > prev) MsgAlert.play(this)      // 背景服務已提示過的不重複響
+        AppState.unread = n
+        if (n == 0) MsgAlert.clear(this)
         if (n == msgCount) return
         msgCount = n
         val dot = msgDot ?: return; val bd = msgBadge ?: return

@@ -96,7 +96,14 @@ class BgService : Service() {
                 .put("speed", if (l.hasSpeed()) l.speed.toDouble() else 0.0).put("platform", "android").put("uwb", 0)
             if (AppState.myEid != 0) b.put("ble_eid", AppState.myEid)
             val d = Api.call("sync", b) as? JSONObject
-            if (d != null) AppState.entities = (d.optJSONArray("entities") ?: JSONArray()).objects().mapNotNull { Entity.parse(it) }
+            if (d != null) {
+                AppState.entities = (d.optJSONArray("entities") ?: JSONArray()).objects().mapNotNull { Entity.parse(it) }
+                // 背景收到新訊息：系統通知（手機預設通知聲／震動）
+                val n = d.optInt("unread") + d.optInt("pending")
+                if (AppState.unread >= 0 && n > AppState.unread) MsgAlert.notify(this, n)
+                if (n == 0) MsgAlert.clear(this)
+                AppState.unread = n
+            }
         } catch (_: Exception) {} finally {
             syncing = false
             if (again) { again = false; scope.launch { sync() } }

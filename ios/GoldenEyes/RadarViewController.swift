@@ -3,6 +3,8 @@ import UIKit
 import ARKit
 import CoreLocation
 import AVFoundation
+import AudioToolbox
+import UserNotifications
 
 final class RadarViewController: UIViewController, ARSessionDelegate, PanelHost {
     // 感測與服務
@@ -110,6 +112,7 @@ final class RadarViewController: UIViewController, ARSessionDelegate, PanelHost 
         uwb.arSession = arView.session
         detector.resultQueue = perceptQ
         Perf.shared.start()
+        askNotifyPermission()
         setupPanelHost()               // 雷達畫面內的滑出面板（網頁固定在裡面，不再搬動）
         PanelWeb.shared.prepare()      // 預載面板網頁（手機內建套件），按鈕可立即開啟
         uwb.onLog = { [weak self] m in self?.toast(m) }
@@ -405,7 +408,7 @@ final class RadarViewController: UIViewController, ARSessionDelegate, PanelHost 
     private let panelLoading = UIView(), panelSpinner = UIActivityIndicatorView(style: .medium), panelLoadLbl = UILabel(), panelRetry = UIButton(type: .system)
     private var panelOpen = false
     private let msgDot = UIView(), msgBadge = PaddedLabel()
-    private var msgCount = 0
+    private var msgCount = -1                // -1：還不知道（第一次同步不響鈴）
     /// 更新【訊息】未讀提示（綠點閃爍＋紅底則數）
     private func setUnread(_ n: Int) {
         guard n != msgCount else { return }
@@ -418,7 +421,33 @@ final class RadarViewController: UIViewController, ARSessionDelegate, PanelHost 
             let a = CABasicAnimation(keyPath: "opacity"); a.fromValue = 1; a.toValue = 0.15
             a.duration = 0.6; a.autoreverses = true; a.repeatCount = .infinity
             msgDot.layer.add(a, forKey: "blink")
-            if more { UIImpactFeedbackGenerator(style: .light).impactOccurred() }
+        }
+        if more { notifyNewMessage(n) }
+        // App 圖示右上角的未讀數
+        UIApplication.shared.applicationIconBadgeNumber = max(0, n)
+        if n <= 0 { UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: ["ge.msg"]) }
+    }
+    /// 收到新訊息：使用手機系統的訊息提示聲與震動
+    /// - App 開著：播放系統「新訊息」提示音（手機切到靜音時自動只震動，與系統行為一致）
+    /// - App 在背景：發出系統通知（使用手機預設通知聲／震動，並顯示在通知中心）
+    private func notifyNewMessage(_ n: Int) {
+        if UIApplication.shared.applicationState == .active {
+            AudioServicesPlayAlertSound(SystemSoundID(1007))
+        } else {
+            let c = UNMutableNotificationContent()
+            c.title = "黃金瞳"
+            c.body = "你有新訊息（共 \(n) 則未讀）"
+            c.sound = .default
+            c.badge = NSNumber(value: n)
+            c.threadIdentifier = "ge.msg"
+            UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: "ge.msg", content: c, trigger: nil))
+        }
+    }
+    /// 第一次啟動時詢問通知權限（背景收到訊息時才能提示）
+    private func askNotifyPermission() {
+        UNUserNotificationCenter.current().getNotificationSettings { st in
+            guard st.authorizationStatus == .notDetermined else { return }
+            UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge]) { _, _ in }
         }
     }
     private var panelBar: UIView?
