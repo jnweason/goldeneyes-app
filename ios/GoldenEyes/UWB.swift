@@ -105,9 +105,9 @@ final class UWBManager: NSObject, NISessionDelegate {
         let s = NISession()
         s.delegateQueue = q
         s.delegate = self
-        var st = st[peer] ?? UWBPeerState()
-        if #available(iOS 16.0, *), UWBManager.supportsCamera, st.camera, let ar = arSession { s.setARSession(ar) } else { st.camera = false }
-        st[peer] = st
+        var ps = st[peer] ?? UWBPeerState()
+        if #available(iOS 16.0, *), UWBManager.supportsCamera, ps.camera, let ar = arSession { s.setARSession(ar) } else { ps.camera = false }
+        st[peer] = ps
         sessions[peer] = s; peerOf[ObjectIdentifier(s)] = peer
         if let tok = peerToken[peer] { run(peer, tok) }
         return s
@@ -207,14 +207,14 @@ final class UWBManager: NSObject, NISessionDelegate {
     func session(_ session: NISession, didInvalidateWith error: Error) {
         guard let peer = peerOf[ObjectIdentifier(session)] else { return }
         peerOf[ObjectIdentifier(session)] = nil; sessions[peer] = nil; rd[peer] = nil
-        var st = st[peer] ?? UWBPeerState()
-        st.running = false; st.lastError = error.localizedDescription; st.tokenSent = nil
+        var ps = st[peer] ?? UWBPeerState()
+        ps.running = false; ps.lastError = error.localizedDescription; ps.tokenSent = nil
         if let e = error as? NIError {
-            if e.code == .userDidNotAllow { denied = true; st.lastError = "未允許「附近互動」權限（設定 → 黃金瞳 → 附近互動）" }
+            if e.code == .userDidNotAllow { denied = true; ps.lastError = "未允許「附近互動」權限（設定 → 黃金瞳 → 附近互動）" }
             // 相機輔助設定失敗：改用不含相機輔助的 UWB（仍有距離＋方向）
-            if st.camera, e.code == .invalidConfiguration || e.code.rawValue == -5884 || e.code.rawValue == -5882 { st.camera = false; st.lastError = "相機輔助無法啟用，已改用一般 UWB" }
+            if ps.camera, e.code == .invalidConfiguration || e.code.rawValue == -5884 || e.code.rawValue == -5882 { ps.camera = false; ps.lastError = "相機輔助無法啟用，已改用一般 UWB" }
         }
-        st[peer] = st
+        st[peer] = ps
         publish()
         if !denied { q.asyncAfter(deadline: .now() + 1) { [weak self] in self?.ensureSession(peer); self?.sendToken(peer); self?.publish() } }
     }
