@@ -77,8 +77,14 @@ final class PersonDetector {
                 return try ObjectDetector(options: o)
             }
             // 只用 CPU：GPU 模式在部分 iPhone 上會讓 App 直接閃退（1.4.0 的問題），輸入已縮小到 384 px，CPU 速度足夠
-            if let d = try? make(false) { mp = d; engine = "MediaPipe（人、汽車、機車、公車、卡車、腳踏車）" }
-            else { error = "MediaPipe 無法啟動，改用 Apple Vision" }
+            // v1.5.6：模型在背景載入（更新 App 後第一次載入要編譯模型，以前在主執行緒做，開 App 前幾秒按鈕會卡）
+            engine = "MediaPipe 載入中（暫用 Apple Vision）"
+            queue.async { [weak self] in
+                let d = try? make(false)
+                guard let self else { return }
+                if let d { self.mp = d; self.engine = "MediaPipe（人、汽車、機車、公車、卡車、腳踏車）" }
+                else { self.error = "MediaPipe 無法啟動，改用 Apple Vision" }
+            }
         } else { error = "找不到偵測模型檔，改用 Apple Vision（僅人體）" }
         #endif
     }
@@ -322,6 +328,8 @@ final class PersonDetector {
     /// 每幀呼叫：用目前相機與目標速度重新計算每個框（跟隨畫面更新，不必等偵測）
     func predict(frame: ARFrame, viewSize: CGSize) {
         let now = CACurrentMediaTime()
+        // v1.5.6：超過 1.2 秒沒被偵測到的框直接移除（人走出畫面、鏡頭轉開，標籤不殘留）
+        tracks = tracks.filter { now - $0.value.lastSeen < 1.2 }
         for (id, var t) in tracks where t.hits > 0 {
             if let r = rectAt(t, cam: frame.camera, viewSize: viewSize, time: now) { t.rect = r; tracks[id] = t }
         }

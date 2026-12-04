@@ -227,6 +227,8 @@ class PersonDetector(ctx: Context) {
     @Synchronized fun predict(rot: FloatArray?) {
         val r = rot ?: return
         val now = SystemClock.uptimeMillis()
+        // v1.5.6：超過 1.2 秒沒被偵測到的框直接移除（人走出畫面、鏡頭轉開，標籤不殘留）
+        if (work.values.removeAll { now - it.lastSeen > 1200 }) tracks = HashMap(work)
         for (t in work.values) if (t.hits > 0) rectAt(t, r, now)?.let { t.rect = it }
     }
     val anyMoving: Boolean get() = tracks.values.any { abs(it.vel[0]) + abs(it.vel[1]) + abs(it.vel[2]) > 0.15 }

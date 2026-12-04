@@ -40,6 +40,8 @@ final class RadarViewController: UIViewController, ARSessionDelegate, PanelHost 
     // v1.5.4 感知執行緒：人物追蹤、身分比對、聲波定位、標籤位置都在這裡算；主執行緒只負責把結果畫上去
     private let perceptQ = DispatchQueue(label: "ge.percept", qos: .userInitiated)
     private var perceptBusy = false
+    private var perceptStartT: CFTimeInterval = 0
+    private var lastApplyT: CFTimeInterval = 0
     struct LocSum { let converged: Bool; let bound: Bool; let lastRangeT: Date }
     private var locSum: [Int: LocSum] = [:]          // 主執行緒用（聲波排程）
     private var lastCounts = (person: 0, vehicle: 0)
@@ -583,7 +585,14 @@ final class RadarViewController: UIViewController, ARSessionDelegate, PanelHost 
         if panelOpen || presentedViewController != nil { return }
         guard let frame = arView.session.currentFrame else { return }
         // 上一幀的感知運算還沒算完：這幀略過（絕不排隊、絕不卡住主執行緒）
-        if perceptBusy { Perf.shared.count("感知略過"); return }
+        let tn = CACurrentMediaTime()
+        // 畫面超過 0.6 秒沒有更新到新結果：先把標籤收起來（寧可暫時不顯示，也不顯示過時的位置）
+        if tn - lastApplyT > 0.6, !bubbles.isEmpty { renderBubbles([]) }
+        if perceptBusy {
+            if tn - perceptStartT < 0.8 { Perf.shared.count("感知略過"); return }
+            perceptBusy = false                          // 保險：上一幀卡住超過 0.8 秒就不再等它
+        }
+        perceptStartT = tn
         tickN &+= 1
         // 人、車、裝置、求救一律即時顯示；店家與大樓由「顯示附近」控制
         let shown = showNearby ? entities : entities.filter { $0.kind != "merchant" && $0.kind != "building" }
@@ -602,6 +611,7 @@ final class RadarViewController: UIViewController, ARSessionDelegate, PanelHost 
                 guard !self.panelOpen, self.presentedViewController == nil else { return }
                 let t1 = CACurrentMediaTime()
                 Perf.shared.section = "畫面更新（標籤）"
+                self.lastApplyT = CACurrentMediaTime()
                 self.apply(out)
                 Perf.shared.section = "閒置"
                 Perf.shared.time("畫面更新", (CACurrentMediaTime() - t1) * 1000)

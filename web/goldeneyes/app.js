@@ -3,7 +3,7 @@
  * 演算法與《系統架構設計書 v2.0》第 3、6 章一致。 */
 (() => {
 'use strict';
-const VER = '1.5.5';
+const VER = '1.5.6';
 // v1.5.4：App 面板套件（panel.php）存在手機裡，由 App 以 window.GE_BOOT 傳入參數
 const BOOT = window.GE_BOOT || null;
 const QS = new URLSearchParams(location.search);

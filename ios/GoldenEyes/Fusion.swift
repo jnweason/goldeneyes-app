@@ -109,6 +109,8 @@ final class FusionEngine {
     func place(entities: [Entity], frame: ARFrame, viewSize: CGSize, fy: Double, tracks: [Int: PersonTrack],
                uwb: [Int: UWBReading], ble: [UInt32: BLESighting], myLoc: CLLocation?, heading: Double?,
                sonar: [Int: SonarView] = [:]) -> ([Placement], [NearItem], [EdgeItem]) {
+        // v1.5.6：標籤只貼在「剛剛（0.8 秒內）真的被偵測到、而且還在畫面內」的人／車框上
+        let tracks = tracks.filter { CACurrentMediaTime() - $0.value.lastSeen < 0.8 && $0.value.rect.intersects(CGRect(origin: .zero, size: viewSize).insetBy(dx: -20, dy: -20)) }
         var out: [Placement] = [], near: [NearItem] = [], edges: [EdgeItem] = []
         let cam = frame.camera, T = cam.transform
         let camPos = simd_float3(T.columns.3.x, T.columns.3.y, T.columns.3.z)
