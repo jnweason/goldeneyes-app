@@ -514,7 +514,6 @@ final class SOSService {
 }
 
 // MARK: - App 進入點
-@main
 /// v1.5.9 訊息通知：一律交給系統通知中心發出，使用手機設定的通知聲／震動（跟隨靜音、專注模式等系統設定）
 final class MsgNotify: NSObject, UNUserNotificationCenterDelegate {
     static let shared = MsgNotify()
@@ -539,6 +538,7 @@ final class MsgNotify: NSObject, UNUserNotificationCenterDelegate {
     }
 }
 
+@main
 final class AppDelegate: UIResponder, UIApplicationDelegate {
     var window: UIWindow?
     func application(_ app: UIApplication, didFinishLaunchingWithOptions opts: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
