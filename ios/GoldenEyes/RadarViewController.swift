@@ -443,11 +443,30 @@ final class RadarViewController: UIViewController, ARSessionDelegate, PanelHost 
                 c.badge = NSNumber(value: n)
                 c.threadIdentifier = "ge.msg"
                 UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: "ge.msg.\(Int(Date().timeIntervalSince1970 * 1000))", content: c, trigger: nil))
-            } else if UIApplication.shared.applicationState == .active {
-                // 沒有通知權限：App 開著時至少播放系統新訊息提示音（靜音時只震動）
-                AudioServicesPlayAlertSound(SystemSoundID(1007))
+            } else {
+                if UIApplication.shared.applicationState == .active {
+                    // 沒有通知權限：App 開著時播放系統新訊息提示音（靜音時只震動）＋畫面提示
+                    AudioServicesPlayAlertSound(SystemSoundID(1007))
+                    self.toast("💬 你有新訊息（共 \(n) 則未讀）")
+                }
+                if st == .notDetermined { MsgNotify.shared.ask() }
+                else if st == .denied { self.askOpenNotifySettings() }
             }
         }
+    }
+    /// 通知被關閉：提示一次並提供「前往設定」按鈕（iOS 只會詢問一次權限，之後只能到設定手動開啟）
+    private var notifyHintShown = false
+    private func askOpenNotifySettings() {
+        guard !notifyHintShown, UIApplication.shared.applicationState == .active, presentedViewController == nil else { return }
+        notifyHintShown = true
+        let a = UIAlertController(title: "訊息通知已關閉", message: "你收到了新訊息，但這支 iPhone 關閉了黃金瞳的通知，App 在背景時不會響鈴。\n\n請按「前往設定」→ 開啟「允許通知」與「聲音」。", preferredStyle: .alert)
+        a.addAction(UIAlertAction(title: "前往設定", style: .default) { _ in
+            let s: String
+            if #available(iOS 16.0, *) { s = UIApplication.openNotificationSettingsURLString } else { s = UIApplication.openSettingsURLString }
+            if let u = URL(string: s) { UIApplication.shared.open(u) }
+        })
+        a.addAction(UIAlertAction(title: "稍後", style: .cancel))
+        present(a, animated: true)
     }
     /// 第一次啟動時詢問通知權限（背景收到訊息時才能提示）
     private func askNotifyPermission() {
