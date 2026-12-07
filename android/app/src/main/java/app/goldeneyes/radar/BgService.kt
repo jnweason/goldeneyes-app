@@ -103,6 +103,9 @@ class BgService : Service() {
                 if (AppState.unread >= 0 && n > AppState.unread) MsgAlert.notify(this, n)
                 if (n == 0) MsgAlert.clear(this)
                 AppState.unread = n
+                val fr = d.optInt("friend_req")
+                if (AppState.friendReq >= 0 && fr > AppState.friendReq) MsgAlert.notifyText(this, "收到新的好友申請（共 $fr 個待確認）", "friends", 80, fr)
+                AppState.friendReq = fr
             }
         } catch (_: Exception) {} finally {
             syncing = false

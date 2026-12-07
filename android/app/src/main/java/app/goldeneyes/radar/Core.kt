@@ -12,7 +12,7 @@ import kotlin.math.*
 
 object Config {
     const val DEFAULT_SERVER = "https://103-17-9-230.sslip.io/goldeneyes/"
-    const val VERSION = "1.5.10"
+    const val VERSION = "1.5.11"
     private lateinit var ctx: Context
     fun init(c: Context) { ctx = c.applicationContext }
     private val sp get() = ctx.getSharedPreferences("ge", Context.MODE_PRIVATE)
@@ -233,15 +233,18 @@ object MsgAlert {
         }
     }
     /** App 在背景：發出系統通知（手機預設通知聲／震動） */
-    fun notify(c: android.content.Context, n: Int) {
+    fun notify(c: android.content.Context, n: Int) = notifyText(c, "你有新訊息（共 $n 則未讀）", "chats", 79, n)
+    /** 通用：發出系統通知，點通知回到 App 並打開指定面板（chats＝訊息、friends＝好友） */
+    fun notifyText(c: android.content.Context, text: String, panel: String, id: Int, n: Int) {
         val nm = c.getSystemService(android.app.NotificationManager::class.java)
-        if (android.os.Build.VERSION.SDK_INT >= 26) nm.createNotificationChannel(android.app.NotificationChannel("msg", "新訊息", android.app.NotificationManager.IMPORTANCE_HIGH))
-        val open = android.app.PendingIntent.getActivity(c, 2, android.content.Intent(c, MainActivity::class.java), android.app.PendingIntent.FLAG_IMMUTABLE)
+        if (android.os.Build.VERSION.SDK_INT >= 26) nm.createNotificationChannel(android.app.NotificationChannel("msg", "新訊息與好友申請", android.app.NotificationManager.IMPORTANCE_HIGH))
+        val it = android.content.Intent(c, MainActivity::class.java).putExtra("open_panel", panel).addFlags(android.content.Intent.FLAG_ACTIVITY_SINGLE_TOP or android.content.Intent.FLAG_ACTIVITY_CLEAR_TOP)
+        val open = android.app.PendingIntent.getActivity(c, id, it, android.app.PendingIntent.FLAG_IMMUTABLE or android.app.PendingIntent.FLAG_UPDATE_CURRENT)
         val nt = androidx.core.app.NotificationCompat.Builder(c, "msg").setSmallIcon(android.R.drawable.sym_action_chat)
-            .setContentTitle("黃金瞳").setContentText("你有新訊息（共 $n 則未讀）").setNumber(n)
+            .setContentTitle("黃金瞳").setContentText(text).setNumber(n)
             .setPriority(androidx.core.app.NotificationCompat.PRIORITY_HIGH).setDefaults(androidx.core.app.NotificationCompat.DEFAULT_ALL)
             .setAutoCancel(true).setContentIntent(open).build()
-        try { nm.notify(79, nt) } catch (_: Throwable) {}
+        try { nm.notify(id, nt) } catch (_: Throwable) {}
     }
     fun clear(c: android.content.Context) { try { c.getSystemService(android.app.NotificationManager::class.java).cancel(79) } catch (_: Throwable) {} }
 }

@@ -424,30 +424,45 @@ final class RadarViewController: UIViewController, ARSessionDelegate, PanelHost 
             msgDot.layer.add(a, forKey: "blink")
         }
         if more { notifyNewMessage(n) }
-        // App 圖示右上角的未讀數
-        UIApplication.shared.applicationIconBadgeNumber = max(0, n)
-        if n <= 0 { UNUserNotificationCenter.current().removeAllDeliveredNotifications() }
+        updateAppBadge()
+        if n <= 0 { UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: deliveredMsgIds); deliveredMsgIds = [] }
     }
+    private var deliveredMsgIds: [String] = []
+    /// v1.5.11 好友申請：數量增加時也發出通知（手機預設通知聲／震動），點通知打開「好友」
+    private var friendReqCount = -1
+    private func setFriendReq(_ n: Int) {
+        guard n != friendReqCount else { return }
+        let more = friendReqCount >= 0 && n > friendReqCount
+        friendReqCount = n
+        if more { postNotify(body: "收到新的好友申請（共 \(n) 個待確認）", panel: "friends", n: max(0, msgCount) + n) }
+        updateAppBadge()
+    }
+    /// App 圖示右上角：未讀訊息＋待確認好友申請
+    private func updateAppBadge() { UIApplication.shared.applicationIconBadgeNumber = max(0, msgCount) + max(0, friendReqCount) }
     /// 收到新訊息：使用手機系統的訊息提示聲與震動
     /// - App 開著：播放系統「新訊息」提示音（手機切到靜音時自動只震動，與系統行為一致）
     /// - App 在背景：發出系統通知（使用手機預設通知聲／震動，並顯示在通知中心）
-    private func notifyNewMessage(_ n: Int) {
+    private func notifyNewMessage(_ n: Int) { postNotify(body: "你有新訊息（共 \(n) 則未讀）", panel: "chats", n: n + max(0, friendReqCount)) }
+    private func postNotify(body: String, panel: String, n: Int) {
         MsgNotify.shared.refresh {
             let st = MsgNotify.shared.status
             if st == .authorized || st == .provisional || st == .ephemeral {
                 // 前景、背景都交給系統通知：手機預設通知聲＋震動（前景由 MsgNotify 顯示橫幅與聲音）
                 let c = UNMutableNotificationContent()
                 c.title = "黃金瞳"
-                c.body = "你有新訊息（共 \(n) 則未讀）"
+                c.body = body
                 c.sound = .default
                 c.badge = NSNumber(value: n)
-                c.threadIdentifier = "ge.msg"
-                UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: "ge.msg.\(Int(Date().timeIntervalSince1970 * 1000))", content: c, trigger: nil))
+                c.threadIdentifier = "ge." + panel
+                c.userInfo = ["panel": panel]
+                let id = "ge.\(panel).\(Int(Date().timeIntervalSince1970 * 1000))"
+                if panel == "chats" { self.deliveredMsgIds.append(id) }
+                UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: id, content: c, trigger: nil))
             } else {
                 if UIApplication.shared.applicationState == .active {
                     // 沒有通知權限：App 開著時播放系統新訊息提示音（靜音時只震動）＋畫面提示
                     AudioServicesPlayAlertSound(SystemSoundID(1007))
-                    self.toast("💬 你有新訊息（共 \(n) 則未讀）")
+                    self.toast((panel == "friends" ? "👋 " : "💬 ") + body)
                 }
                 if st == .notDetermined { MsgNotify.shared.ask() }
                 else if st == .denied { self.askOpenNotifySettings() }
@@ -471,7 +486,13 @@ final class RadarViewController: UIViewController, ARSessionDelegate, PanelHost 
     /// 第一次啟動時詢問通知權限（背景收到訊息時才能提示）
     private func askNotifyPermission() {
         MsgNotify.shared.refresh { if MsgNotify.shared.status == .notDetermined { MsgNotify.shared.ask() } }
-        NotificationCenter.default.addObserver(forName: MsgNotify.openChats, object: nil, queue: .main) { [weak self] _ in self?.openPanel("chats") }
+        NotificationCenter.default.addObserver(forName: MsgNotify.openChats, object: nil, queue: .main) { [weak self] n in
+            guard let self else { return }
+            let p = (n.object as? String) ?? "chats"
+            let wasOpen = self.panelOpen
+            if wasOpen { self.closePanel() }
+            DispatchQueue.main.asyncAfter(deadline: .now() + (wasOpen ? 0.3 : 0)) { self.openPanel(p) }
+        }
     }
     private var panelBar: UIView?
     private var panelNearSwitch: UISwitch?
@@ -676,6 +697,7 @@ final class RadarViewController: UIViewController, ARSessionDelegate, PanelHost 
                 self.updateVisButton()
                 self.sonarOnDemand()
                 self.setUnread(((d["unread"] as? NSNumber)?.intValue ?? 0) + ((d["pending"] as? NSNumber)?.intValue ?? 0))
+                self.setFriendReq((d["friend_req"] as? NSNumber)?.intValue ?? 0)
             } catch APIError.unauthorized {
                 (UIApplication.shared.delegate as? AppDelegate)?.logout()
             } catch { self.syncError = error.localizedDescription }

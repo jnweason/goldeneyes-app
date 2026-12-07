@@ -533,7 +533,8 @@ final class MsgNotify: NSObject, UNUserNotificationCenterDelegate {
     }
     /// 點通知 → 打開【訊息】
     func userNotificationCenter(_ c: UNUserNotificationCenter, didReceive r: UNNotificationResponse, withCompletionHandler h: @escaping () -> Void) {
-        DispatchQueue.main.async { NotificationCenter.default.post(name: MsgNotify.openChats, object: nil) }
+        let panel = r.notification.request.content.userInfo["panel"] as? String ?? "chats"
+        DispatchQueue.main.async { NotificationCenter.default.post(name: MsgNotify.openChats, object: panel) }
         h()
     }
 }

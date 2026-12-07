@@ -36,6 +36,8 @@ object AppState {
     var myEid = 0
     /** 目前未讀訊息數（-1＝尚未取得） */
     @Volatile var unread = -1
+    /** 目前待確認的好友申請數（-1＝尚未取得） */
+    @Volatile var friendReq = -1
     /** App 畫面（雷達或面板）是否在前景 */
     var fg = false
     private var uiCount = 0
@@ -114,8 +116,16 @@ class MainActivity : AppCompatActivity() {
         root.post { try { android.webkit.WebView(applicationContext).destroy() } catch (_: Throwable) {} }
     }
 
+    override fun onNewIntent(intent: Intent) { super.onNewIntent(intent); setIntent(intent) }
+    /** 點通知進來：打開指定面板（訊息／好友） */
+    private fun openFromNotification() {
+        val p = intent?.getStringExtra("open_panel") ?: return
+        intent?.removeExtra("open_panel")
+        root.postDelayed({ openPanel(p) }, 300)
+    }
     override fun onResume() {
         super.onResume()
+        openFromNotification()
         if (Config.token == null) { stopAll(); startActivity(Intent(this, WebPanelActivity::class.java).putExtra("panel", "auth")); return }
         val need = requiredPerms().filter { ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED }
         if (need.isNotEmpty() && !asked) { asked = true; requestPermissions(need.toTypedArray(), 7); return }
@@ -241,6 +251,10 @@ class MainActivity : AppCompatActivity() {
             syncError = null
             updateNotice(d); updateVisButton()
             setUnread(d.optInt("unread") + d.optInt("pending"))
+            // v1.5.11 好友申請：數量增加 → 手機預設提示聲／震動＋畫面提示
+            val fr = d.optInt("friend_req")
+            if (AppState.friendReq >= 0 && fr > AppState.friendReq) { MsgAlert.play(this@MainActivity); toast("👋 收到新的好友申請（共 $fr 個待確認）") }
+            AppState.friendReq = fr
         } catch (e: ApiException) { if (e.unauthorized) logout() else syncError = e.message }
         catch (e: Exception) { syncError = "網路連線失敗" }
         finally {
