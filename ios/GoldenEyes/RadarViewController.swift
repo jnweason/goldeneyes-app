@@ -147,6 +147,7 @@ final class RadarViewController: UIViewController, ARSessionDelegate, PanelHost 
         else { stopLoops(); SonarEngine.shared.stop() }
     }
     @objc private func appForeground() {
+        MsgNotify.shared.refresh()
         let n = msgCount; msgCount = -1; setUnread(n)
         if !sos.active { location.keepAlive(false) }
         location.lowPower(false)
@@ -425,30 +426,33 @@ final class RadarViewController: UIViewController, ARSessionDelegate, PanelHost 
         if more { notifyNewMessage(n) }
         // App 圖示右上角的未讀數
         UIApplication.shared.applicationIconBadgeNumber = max(0, n)
-        if n <= 0 { UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: ["ge.msg"]) }
+        if n <= 0 { UNUserNotificationCenter.current().removeAllDeliveredNotifications() }
     }
     /// 收到新訊息：使用手機系統的訊息提示聲與震動
     /// - App 開著：播放系統「新訊息」提示音（手機切到靜音時自動只震動，與系統行為一致）
     /// - App 在背景：發出系統通知（使用手機預設通知聲／震動，並顯示在通知中心）
     private func notifyNewMessage(_ n: Int) {
-        if UIApplication.shared.applicationState == .active {
-            AudioServicesPlayAlertSound(SystemSoundID(1007))
-        } else {
-            let c = UNMutableNotificationContent()
-            c.title = "黃金瞳"
-            c.body = "你有新訊息（共 \(n) 則未讀）"
-            c.sound = .default
-            c.badge = NSNumber(value: n)
-            c.threadIdentifier = "ge.msg"
-            UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: "ge.msg", content: c, trigger: nil))
+        MsgNotify.shared.refresh {
+            let st = MsgNotify.shared.status
+            if st == .authorized || st == .provisional || st == .ephemeral {
+                // 前景、背景都交給系統通知：手機預設通知聲＋震動（前景由 MsgNotify 顯示橫幅與聲音）
+                let c = UNMutableNotificationContent()
+                c.title = "黃金瞳"
+                c.body = "你有新訊息（共 \(n) 則未讀）"
+                c.sound = .default
+                c.badge = NSNumber(value: n)
+                c.threadIdentifier = "ge.msg"
+                UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: "ge.msg.\(Int(Date().timeIntervalSince1970 * 1000))", content: c, trigger: nil))
+            } else if UIApplication.shared.applicationState == .active {
+                // 沒有通知權限：App 開著時至少播放系統新訊息提示音（靜音時只震動）
+                AudioServicesPlayAlertSound(SystemSoundID(1007))
+            }
         }
     }
     /// 第一次啟動時詢問通知權限（背景收到訊息時才能提示）
     private func askNotifyPermission() {
-        UNUserNotificationCenter.current().getNotificationSettings { st in
-            guard st.authorizationStatus == .notDetermined else { return }
-            UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge]) { _, _ in }
-        }
+        MsgNotify.shared.refresh { if MsgNotify.shared.status == .notDetermined { MsgNotify.shared.ask() } }
+        NotificationCenter.default.addObserver(forName: MsgNotify.openChats, object: nil, queue: .main) { [weak self] _ in self?.openPanel("chats") }
     }
     private var panelBar: UIView?
     private var panelNearSwitch: UISwitch?
@@ -950,6 +954,9 @@ final class RadarViewController: UIViewController, ARSessionDelegate, PanelHost 
             }
             return (dt, ds, fusion.lastMethod, lc)
         }
+        let ns = MsgNotify.shared.status
+        rows.append(row(ns == .authorized || ns == .provisional, ns == .authorized || ns == .provisional ? "訊息通知：已允許" : "訊息通知：未允許",
+                        ns == .denied ? "收到訊息不會響鈴：請到 設定 → 黃金瞳 → 通知 → 開啟「允許通知」與「聲音」" : "收到訊息使用手機預設通知聲與震動"))
         let l = location.location
         rows.append(row(l != nil, l != nil ? "GPS 已定位（±\(Int(l!.horizontalAccuracy))m）" : "尚未取得 GPS", (l?.horizontalAccuracy ?? 99) > 20 ? "室內 GPS 誤差大，10 m 內改用 UWB／藍牙／影像判斷" : ""))
         rows.append(row(location.heading != nil, location.heading != nil ? "指南針正常" : "沒有方向資料", ""))

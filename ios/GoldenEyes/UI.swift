@@ -1,5 +1,6 @@
 // 黃金瞳 iOS：氣泡元件、網頁面板、緊急求救服務、App 進入點
 import UIKit
+import UserNotifications
 import WebKit
 import CoreLocation
 
@@ -514,10 +515,35 @@ final class SOSService {
 
 // MARK: - App 進入點
 @main
+/// v1.5.9 訊息通知：一律交給系統通知中心發出，使用手機設定的通知聲／震動（跟隨靜音、專注模式等系統設定）
+final class MsgNotify: NSObject, UNUserNotificationCenterDelegate {
+    static let shared = MsgNotify()
+    static let openChats = Notification.Name("ge.openChats")
+    private(set) var status: UNAuthorizationStatus = .notDetermined
+    func refresh(_ done: (() -> Void)? = nil) {
+        UNUserNotificationCenter.current().getNotificationSettings { st in
+            DispatchQueue.main.async { self.status = st.authorizationStatus; done?() }
+        }
+    }
+    func ask() {
+        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge]) { _, _ in self.refresh() }
+    }
+    /// App 開著時也顯示橫幅並播放系統通知聲
+    func userNotificationCenter(_ c: UNUserNotificationCenter, willPresent n: UNNotification, withCompletionHandler h: @escaping (UNNotificationPresentationOptions) -> Void) {
+        h([.banner, .list, .sound, .badge])
+    }
+    /// 點通知 → 打開【訊息】
+    func userNotificationCenter(_ c: UNUserNotificationCenter, didReceive r: UNNotificationResponse, withCompletionHandler h: @escaping () -> Void) {
+        DispatchQueue.main.async { NotificationCenter.default.post(name: MsgNotify.openChats, object: nil) }
+        h()
+    }
+}
+
 final class AppDelegate: UIResponder, UIApplicationDelegate {
     var window: UIWindow?
     func application(_ app: UIApplication, didFinishLaunchingWithOptions opts: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
         CrashLog.install()
+        UNUserNotificationCenter.current().delegate = MsgNotify.shared
         window = UIWindow(frame: UIScreen.main.bounds)
         window?.overrideUserInterfaceStyle = .dark
         showRoot()

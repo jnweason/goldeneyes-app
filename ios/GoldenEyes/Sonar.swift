@@ -58,6 +58,8 @@ final class SonarEngine {
         do {
             try s.setCategory(.playAndRecord, mode: .measurement, options: [.mixWithOthers, .defaultToSpeaker, .allowBluetoothA2DP])
             try? s.setPreferredSampleRate(48000)
+            // v1.5.9：iOS 預設在「錄音中」會把系統提示音與震動全部靜音（聲波測距一直在錄音 → 收到訊息沒聲音也沒震動）
+            if #available(iOS 13.0, *) { try? s.setAllowHapticsAndSystemSoundsDuringRecording(true) }
             try s.setActive(true)
         } catch { self.error = "音訊無法啟動：\(error.localizedDescription)"; return false }
         let input = engine.inputNode
